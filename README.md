@@ -15,7 +15,7 @@ Prüfungen und der Rückweg stehen in `M2-M6-BERICHT.md`, die Belege aus der Mac
 
 ```sh
 cargo build          # ohne Root, ohne C-Compiler; libwayland wird per dlopen geladen
-cargo test           # 54 Unit-Tests; dazu dbus/ 13, lid/ 6, gui/ 4
+cargo test           # 54 Unit-Tests; dazu dbus/ 13, lid/ 6, gui/ 6
 sh tests/integration.sh   # Integrationstest gegen einen virtuellen Ausgang
 ```
 

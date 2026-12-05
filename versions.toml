@@ -1,0 +1,11 @@
+# Gegen welche Paket-Version zuletzt geprueft wurde.
+[hyprland]
+pacman_version = "0.57.2-2.1"      # Repository cachyos-extra-v3 (Arch extra: 0.57.2-2)
+upstream_tag = "v0.57.2"
+verified_live = false              # true nur nach einem Lauf auf einer echten Sitzung
+note = "hl.dsp.dpms, hyprctl-JSON, Eventnamen; Probe +1px galt 2026-12-05 als wirksam"
+
+[noctalia]
+pacman_version = "5.6.0-2.1"
+upstream_tag = "v5.6.0"
+relation = "keine Laufzeitabhaengigkeit (nur .desktop-Eintrag und notify-send im Desktop)"
