@@ -53,7 +53,22 @@ for d in dbus lid; do (cd $d && cargo build && cargo test && cargo clippy --all-
 ```
 
 `cargo test` deckt Engine, Identität, D-Bus und Deckel-Entscheidung ab; es braucht keine
-Sitzung. Die GUI-Tests (inkl. `tests/controller.rs` gegen einen Mock auf privatem Bus) laufen
+Sitzung.
+
+Wenn ein Wayland-Host da ist (auf einem Runner `weston --backend=headless`, sonst die
+laufende Sitzung), kommt der E2E-Lauf dazu:
+
+```sh
+sh tests/e2e-headless.sh     # 0 = bestanden, 77 = übersprungen, 1 = Fehler
+```
+
+Er startet eine private Hyprland-Instanz, legt virtuelle Ausgänge über
+`hyprctl output create headless` an und prüft: Daemon sieht die Ausgänge, die Regel
+erzeugt eine geplante Abweichung, Hotplug (Abgang und Zugang) wird erkannt.
+
+**`Apply` bleibt dort SKIP.** Hyprland antwortet im verschachtelten Betrieb nicht auf
+`zwlr_output_configuration`; `shm apply` meldet trotzdem „Regeln angewendet (ueber shmd)".
+Ein SKIP ist nicht bestanden und muss im Bericht als nicht geprüft stehen. Die GUI-Tests (inkl. `tests/controller.rs` gegen einen Mock auf privatem Bus) laufen
 headless, brauchen aber die GTK-Bibliotheken.
 
 ## Grenze: was nur die Workstation kann
@@ -63,8 +78,9 @@ Release-Notes, nicht als „getestet" in den Bericht:
 
 - Erst-Manager-Probe (`effect=true`), also ob diese Instanz wirklich der einzige Client ist.
 - `hl.dsp.dpms` an einem echten Ausgang, Deckel zu/auf (DPMS + Suspend).
-- Hotplug eines echten Ausgangs, `display-mode intern`/`alle`.
-- Ein Kabel-/Dock-Wechsel mit realen Monitoren.
+- Ein Kabel-/Dock-Wechsel mit realen Monitoren (virtueller Hotplug ist im E2E abgedeckt).
+- Ob `apply` auf einem **headless Host** (weston) durchgeht: dort ist es ungetestet, im
+  verschachtelten Betrieb antwortet Hyprland nicht.
 
 ## Versionsnummern (SemVer 2.0.0)
 

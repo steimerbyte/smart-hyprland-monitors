@@ -60,6 +60,17 @@ for d in dbus lid; do (cd "$d" && cargo build && cargo test && cargo clippy --al
 
 Die GUI ist optional; fehlen die GTK-Pakete, ist das ein Hinweis im Bericht, kein Fehler.
 
+Gibt es einen Wayland-Host (`weston --backend=headless`, sonst die laufende Sitzung), dann
+zusätzlich:
+
+```sh
+sh tests/e2e-headless.sh     # 0 = bestanden, 77 = übersprungen, 1 = Fehler
+```
+
+Das legt eine private Hyprland-Instanz mit virtuellen `HEADLESS-*`-Ausgängen an und prüft
+Status, Regelabgleich und Hotplug. `SKIP` (kein Host, oder `apply` antwortet nicht) ist
+**nicht** bestanden und gehört so in den Bericht.
+
 ## 4. Entscheiden
 
 - **Grün und keine berührende Upstream-Änderung**: nichts ändern, nichts veröffentlichen.
