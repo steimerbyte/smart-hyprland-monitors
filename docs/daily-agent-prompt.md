@@ -64,12 +64,28 @@ Die GUI ist optional; fehlen die GTK-Pakete, ist das ein Hinweis im Bericht, kei
 
 - **Grün und keine berührende Upstream-Änderung**: nichts ändern, nichts veröffentlichen.
 - **Grün, aber pacman liefert eine neue Hyprland-Version** und die drei Kanten sind
-  unverändert: `versions.toml` (`pacman_version`, `upstream_tag`) bumpen, Patch-Version (0.1.x), Release.
-- **Bruchstelle gefunden**: den kleinsten Fix im Code, Abschnitt 3 wiederholen, dann Minor
-  (0.2.0) und Release. Findest du keinen sicheren Fix: **nichts veröffentlichen**, PR
-  aufmachen und im Bericht sagen, welche Kante gebrochen ist.
+  unverändert: nur `versions.toml` (`pacman_version`, `upstream_tag`) bumpen und committen.
+  **Kein Release** — der Code ist derselbe, nur der Prüfstand ist neuer.
+- **Bruchstelle gefunden**: den kleinsten Fix im Code, Abschnitt 3 wiederholen, dann PATCH
+  (`x.y.Z`) und Release. Ändert der Fix den Vertrag, MINOR (`x.Y.0`). Findest du keinen
+  sicheren Fix: **nichts veröffentlichen**, PR aufmachen und im Bericht sagen, welche Kante
+  gebrochen ist.
 
-## 5. Veröffentlichen (nur bei vollständig grünem Lauf)
+## 5. Versionsnummer wählen (SemVer 2.0.0)
+
+Grundlage ist <https://semver.org/>. Öffentliche Schnittstelle dieses Projekts:
+`config.toml`-Schlüssel, CLI-Flags von `shm`/`shmd`, D-Bus `org.hyprland.SmartMonitors1`.
+
+- **PATCH** (`x.y.Z`): nur Fehler behoben, nichts Neues, nichts geändert.
+- **MINOR** (`x.Y.0`): neue Funktion oder größerer Umbau. Solange die erste Zahl `0` ist,
+  sind hier auch Vertragsbrüche zu Hause (SemVer Regel 4: `0.y.z` ist Entwicklung).
+- **MAJOR** (`X.0.0`): **nur auf Anweisung des Owners** — viele Dinge gleichzeitig, neue
+  Architektur oder der bewusste Sprung auf `1.0.0`. Ohne diese Anweisung nie.
+
+Die Stufe folgt dem stärksten Eingriff, nicht der Menge. Alle vier `Cargo.toml` bekommen
+dieselbe Nummer; die Release-Notes nennen Stufe und Grund in einem Satz.
+
+## 6. Veröffentlichen (nur bei vollständig grünem Lauf)
 
 ```sh
 # alle vier Cargo.toml auf dieselbe Version, versions.toml nachziehen
@@ -89,7 +105,7 @@ head -1` in die Notes schreiben. In die Notes: was sich geändert hat, gegen wel
 Hyprland-Version geprüft, und ausdrücklich, was **nicht** geprüft werden konnte (echte
 Sitzung: Erst-Manager-Probe, DPMS, Deckel, Hotplug).
 
-## 6. Berichten
+## 7. Berichten
 
 - Nichts zu tun: eine Zeile — `Wartung: grün, pacman Hyprland <pkgver>-<pkgrel> unverändert, geprüft <x>.`
 - Sonst höchstens acht Zeilen: Befund, Fix, Testausgabe in Kurzform (Zahl der Tests),

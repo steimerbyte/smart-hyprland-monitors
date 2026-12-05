@@ -66,13 +66,42 @@ Release-Notes, nicht als „getestet" in den Bericht:
 - Hotplug eines echten Ausgangs, `display-mode intern`/`alle`.
 - Ein Kabel-/Dock-Wechsel mit realen Monitoren.
 
+## Versionsnummern (SemVer 2.0.0)
+
+Maßgeblich ist <https://semver.org/> (Tom Preston-Werner, CC BY 3.0), Regeln 1–8.
+Regel 1 verlangt eine **erklärte öffentliche Schnittstelle** — das sind hier:
+
+- die Schlüssel und die Bedeutung von `~/.config/smart-hyprland-monitors/config.toml`,
+- die Befehle und Flags von `shm` / `shmd`,
+- die D-Bus-Schnittstelle `org.hyprland.SmartMonitors1` samt Methoden und Signalen,
+- das, was `shm status` und `shm-gui` dem Nutzer als Zustand zeigen.
+
+`X.Y.Z` wird nach dem **stärksten** Eingriff der Änderung gewählt, nicht nach der Menge:
+
+| Stufe | Wann | Beispiele | Wer entscheidet |
+|---|---|---|---|
+| **PATCH** `x.y.Z` | nur Fehler behoben, nichts Neues, nichts geändert (SemVer Regel 6) | Absturz beim Deckel-Zuklappen, `shm status` zeigt die falsche Einheit | der Wartungslauf |
+| **MINOR** `x.Y.0` | neue Funktion, rückwärtskompatibel; größerer Umbau; solange `x = 0`, auch jeder Vertragsbruch (SemVer Regeln 4 und 7) | neuer D-Bus-Aufruf, neues Config-Feld, GUI ohne blockierenden UI-Thread | der Wartungslauf |
+| **MAJOR** `X.0.0` | nur wenn der Vertrag neu geschnitten wird: viele Dinge gleichzeitig, eine komplett neue Architektur, oder der bewusste Schritt in die Stabilität mit `1.0.0` | Config-Format neu, IPC ausgetauscht | **nur der Owner** |
+
+Regeln für den Lauf:
+
+- Die Stufe folgt dem stärksten Eingriff. Zehn Fehlerbehebungen bleiben PATCH.
+- Solange die erste Zahl `0` ist, gilt SemVer Regel 4: das Projekt ist in der
+  Entwicklungsphase. `0.Y` trägt neue Funktionen **und** Vertragsbrüche, `Z` bleibt
+  Fehlern vorbehalten. Ein Sprung auf `1.0.0` ist eine Entscheidung des Owners.
+- Beim Bump bekommen **alle vier** `Cargo.toml` dieselbe Nummer, der Tag ist
+  `vX.Y.Z`, die Release-Notes nennen Stufe und Grund in einem Satz. Es gibt keine
+  zweite Versionsquelle.
+- Ein Bump ohne grünen Lauf (Bauen, Tests, Clippy) ist kein Release, sondern ein Fehler.
+
 ## Release
 
-Nur bei vollständig grünem Lauf. SemVer: `0.1.x` = reine Kompatibilitätsanpassung,
-`0.2.0` = neues Verhalten, `1.0.0` = Vertrag stabil.
+Nur bei vollständig grünem Lauf.
 
-1. Alle vier `Cargo.toml` auf dieselbe Version setzen.
-2. `versions.toml`: `hyprland.declared` auf die geprüfte Upstream-Version.
+1. Stufe nach dem Abschnitt oben wählen; alle vier `Cargo.toml` auf dieselbe Version.
+2. `versions.toml`: `pacman_version` und `upstream_tag` auf die geprüfte Version.
+   Eine neue pacman-Version ohne Code-Änderung ist **kein** Release — nur der Eintrag.
 3. Commit `Wartung: Hyprland <alt> -> <neu>` bzw. `Fix: <Kante> für Hyprland <version>`.
 4. Tag `v<version>`, Release mit `shm`, `shmd`, `SHA256SUMS`; `shm-gui` nur, wenn es auf
    x86_64-Linux gebaut wurde, und dann mit `ldd --version | head -1` in den Notes.
