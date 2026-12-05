@@ -1,0 +1,132 @@
+use std::sync::Arc;
+
+use zbus::blocking::Connection;
+use zbus::blocking::connection::Builder;
+
+use crate::backend::Backend;
+use crate::error::Error;
+use crate::wire::{self, Dict};
+use crate::{BUS_NAME, INTERFACE_NAME, OBJECT_PATH, SIGNAL_CONFIG_CHANGED, SIGNAL_OUTPUTS_CHANGED};
+
+struct Service {
+    backend: Arc<dyn Backend>,
+}
+
+#[zbus::interface(name = "org.hyprland.SmartMonitors1")]
+impl Service {
+    fn list_outputs(&self) -> Result<Vec<Dict>, Error> {
+        Ok(self
+            .backend
+            .list_outputs()?
+            .iter()
+            .map(wire::output_to_dict)
+            .collect())
+    }
+
+    fn get_output(&self, name: &str) -> Result<Dict, Error> {
+        Ok(wire::output_to_dict(&self.backend.get_output(name)?))
+    }
+
+    async fn set_output(
+        &self,
+        name: &str,
+        fields: Dict,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> Result<(), Error> {
+        self.backend.set_output(name, wire::parse_patch(&fields)?)?;
+        emit(conn, SIGNAL_OUTPUTS_CHANGED).await?;
+        Ok(())
+    }
+
+    async fn apply(&self, #[zbus(connection)] conn: &zbus::Connection) -> Result<(), Error> {
+        self.backend.apply()?;
+        emit(conn, SIGNAL_OUTPUTS_CHANGED).await?;
+        Ok(())
+    }
+
+    async fn reload(&self, #[zbus(connection)] conn: &zbus::Connection) -> Result<(), Error> {
+        self.backend.reload()?;
+        emit(conn, SIGNAL_CONFIG_CHANGED).await?;
+        Ok(())
+    }
+
+    async fn set_lid_policy(
+        &self,
+        policy: &str,
+        only_without_external: bool,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> Result<(), Error> {
+        self.backend
+            .set_lid_policy(policy, only_without_external)?;
+        emit(conn, SIGNAL_CONFIG_CHANGED).await?;
+        Ok(())
+    }
+
+    fn get_status(&self) -> Result<Dict, Error> {
+        Ok(wire::status_to_dict(&self.backend.status()))
+    }
+
+    #[zbus(signal)]
+    async fn outputs_changed(emitter: &zbus::object_server::SignalEmitter<'_>)
+    -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn config_changed(emitter: &zbus::object_server::SignalEmitter<'_>)
+    -> zbus::Result<()>;
+}
+
+async fn emit(conn: &zbus::Connection, signal: &str) -> zbus::Result<()> {
+    conn.emit_signal(None::<&str>, OBJECT_PATH, INTERFACE_NAME, signal, &())
+        .await
+}
+
+/// Der registrierte Dienst. Lebt, solange der Daemon ihn braucht; `Drop` räumt ihn ab.
+pub struct Server {
+    conn: Connection,
+}
+
+impl Server {
+    /// Nach einer vom Daemon selbst erkannten oder angewandten Änderung.
+    pub fn emit_outputs_changed(&self) -> zbus::Result<()> {
+        self.conn.emit_signal(
+            None::<&str>,
+            OBJECT_PATH,
+            INTERFACE_NAME,
+            SIGNAL_OUTPUTS_CHANGED,
+            &(),
+        )
+    }
+
+    /// Nach einer vom Daemon selbst ausgelösten Config-Änderung.
+    pub fn emit_config_changed(&self) -> zbus::Result<()> {
+        self.conn.emit_signal(
+            None::<&str>,
+            OBJECT_PATH,
+            INTERFACE_NAME,
+            SIGNAL_CONFIG_CHANGED,
+            &(),
+        )
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+/// Registriert die Schnittstelle auf dem Session-Bus.
+pub fn serve(backend: Arc<dyn Backend>) -> zbus::Result<Server> {
+    register(Builder::session()?, backend)
+}
+
+/// Wie [`serve`], aber auf dem Bus unter `address` — für Tests gegen einen privaten Bus.
+pub fn serve_on(backend: Arc<dyn Backend>, address: &str) -> zbus::Result<Server> {
+    register(Builder::address(address)?, backend)
+}
+
+fn register(builder: Builder, backend: Arc<dyn Backend>) -> zbus::Result<Server> {
+    let conn = builder
+        .name(BUS_NAME)?
+        .serve_at(OBJECT_PATH, Service { backend })?
+        .build()?;
+    Ok(Server { conn })
+}

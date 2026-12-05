@@ -1,0 +1,582 @@
+//! Tests gegen einen privaten `dbus-daemon` — nie gegen den echten Session-Bus.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use shm_dbus::{Backend, Client, Error, Output, OutputPatch, OutputState, Status, serve_on};
+use zbus::blocking::Proxy;
+use zbus::blocking::proxy::SignalIterator;
+use zbus::zvariant::{OwnedValue, Value};
+
+const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
+static BUS_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Ein eigener `dbus-daemon`, der mit dem Test endet.
+struct PrivateBus {
+    child: Child,
+    address: String,
+    dir: std::path::PathBuf,
+}
+
+impl PrivateBus {
+    fn start() -> PrivateBus {
+        let dir = std::env::temp_dir().join(format!(
+            "shm-dbus-test-{}-{}",
+            std::process::id(),
+            BUS_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = dir.join("bus.conf");
+        std::fs::write(&config, BUS_CONFIG).expect("write bus.conf");
+        let stderr = std::fs::File::create(dir.join("daemon.stderr")).expect("stderr file");
+        let mut child = Command::new("dbus-daemon")
+            .arg("--config-file")
+            .arg(&config)
+            .arg("--print-address")
+            .arg("--nofork")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("dbus-daemon must be installed");
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut address)
+            .expect("read bus address");
+        let address = address.trim().to_string();
+        assert!(
+            !address.is_empty(),
+            "dbus-daemon printed no address: {}",
+            std::fs::read_to_string(dir.join("daemon.stderr")).unwrap_or_default()
+        );
+        PrivateBus { child, address, dir }
+    }
+
+    /// Proxy für Prüfungen auf Wire-Ebene (Fehlernamen, Wörterbuchform).
+    fn raw_proxy(&self) -> Proxy<'static> {
+        let conn = zbus::blocking::connection::Builder::address(self.address.as_str())
+            .expect("bus address")
+            .build()
+            .expect("connect to private bus");
+        Proxy::new_owned(
+            conn,
+            shm_dbus::BUS_NAME,
+            shm_dbus::OBJECT_PATH,
+            shm_dbus::INTERFACE_NAME,
+        )
+        .expect("proxy")
+    }
+}
+
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Call {
+    ListOutputs,
+    GetOutput(String),
+    SetOutput(String, OutputPatch),
+    Apply,
+    Reload,
+    SetLidPolicy(String, bool),
+}
+
+struct Mock {
+    outputs: Mutex<Vec<Output>>,
+    calls: Mutex<Vec<Call>>,
+    status: Status,
+}
+
+impl Mock {
+    fn new() -> Arc<Mock> {
+        Arc::new(Mock {
+            outputs: Mutex::new(fixture()),
+            calls: Mutex::new(Vec::new()),
+            status: Status {
+                manager: "shmd".into(),
+                other_manager: false,
+                version: "0.1.0".into(),
+                lid_policy: "suspend".into(),
+                lid_only_without_external: true,
+            },
+        })
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Backend for Mock {
+    fn list_outputs(&self) -> Result<Vec<Output>, Error> {
+        self.calls.lock().unwrap().push(Call::ListOutputs);
+        Ok(self.outputs.lock().unwrap().clone())
+    }
+
+    fn get_output(&self, name: &str) -> Result<Output, Error> {
+        self.calls.lock().unwrap().push(Call::GetOutput(name.into()));
+        self.outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|o| o.name == name)
+            .cloned()
+            .ok_or_else(|| Error::NoSuchOutput(format!("no output '{name}'")))
+    }
+
+    fn set_output(&self, name: &str, patch: OutputPatch) -> Result<(), Error> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::SetOutput(name.into(), patch.clone()));
+        let mut outputs = self.outputs.lock().unwrap();
+        let output = outputs
+            .iter_mut()
+            .find(|o| o.name == name)
+            .ok_or_else(|| Error::NoSuchOutput(format!("no output '{name}'")))?;
+        if let Some(v) = patch.enabled {
+            output.desired.enabled = v;
+        }
+        if let Some(v) = &patch.mode {
+            output.desired.mode = v.clone();
+        }
+        if let Some(v) = patch.refresh {
+            output.desired.refresh = v;
+        }
+        if let Some(v) = &patch.position {
+            output.desired.position = v.clone();
+        }
+        if let Some(v) = patch.scale {
+            output.desired.scale = v;
+        }
+        if let Some(v) = &patch.transform {
+            output.desired.transform = v.clone();
+        }
+        if let Some(v) = patch.vrr {
+            output.desired.vrr = v;
+        }
+        Ok(())
+    }
+
+    fn apply(&self) -> Result<(), Error> {
+        self.calls.lock().unwrap().push(Call::Apply);
+        Ok(())
+    }
+
+    fn reload(&self) -> Result<(), Error> {
+        self.calls.lock().unwrap().push(Call::Reload);
+        Ok(())
+    }
+
+    fn set_lid_policy(&self, policy: &str, only_without_external: bool) -> Result<(), Error> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::SetLidPolicy(policy.into(), only_without_external));
+        Ok(())
+    }
+
+    fn status(&self) -> Status {
+        self.status.clone()
+    }
+}
+
+/// `DP-5` will Position `0x0`, Transformation `90` und 60 Hz, real anliegend sind
+/// `0x1`, `normal` und 59,94 Hz — damit Soll und Ist unterscheidbar bleiben.
+fn fixture() -> Vec<Output> {
+    vec![
+        Output {
+            name: "DP-5".into(),
+            description: "LG Electronics 22EA63 0x01010101".into(),
+            make: "LG Electronics".into(),
+            model: "22EA63".into(),
+            serial: "0x01010101".into(),
+            desired: OutputState {
+                enabled: true,
+                mode: "1920x1080".into(),
+                refresh: 60.0,
+                position: "0x0".into(),
+                scale: 1.0,
+                transform: "90".into(),
+                vrr: false,
+            },
+            current: OutputState {
+                enabled: true,
+                mode: "1920x1080".into(),
+                refresh: 59.94,
+                position: "0x1".into(),
+                scale: 1.0,
+                transform: "normal".into(),
+                vrr: false,
+            },
+        },
+        Output {
+            name: "eDP-1".into(),
+            description: "Chimei Innolux Corporation 0x1404 0x00000000".into(),
+            make: "Chimei Innolux Corporation".into(),
+            model: "0x1404".into(),
+            serial: "0x00000000".into(),
+            desired: OutputState {
+                enabled: true,
+                mode: "1920x1080".into(),
+                refresh: 60.0,
+                position: "4720x0".into(),
+                scale: 1.0,
+                transform: "normal".into(),
+                vrr: false,
+            },
+            current: OutputState {
+                enabled: true,
+                mode: "1920x1080".into(),
+                refresh: 60.0,
+                position: "4720x0".into(),
+                scale: 1.0,
+                transform: "normal".into(),
+                vrr: false,
+            },
+        },
+    ]
+}
+
+type Dict = HashMap<String, OwnedValue>;
+
+fn method_error_name(err: &zbus::Error) -> String {
+    match err {
+        zbus::Error::MethodError(name, ..) => name.as_str().to_string(),
+        other => panic!("expected a method error, got {other:?}"),
+    }
+}
+
+/// Werte in `a{sv}` kommen als Variante (`v`) oder direkt — beides prüfen wir.
+fn unwrap_variant<'a, 'v>(mut value: &'a Value<'v>) -> &'a Value<'v> {
+    while let Value::Value(v) = value {
+        value = v;
+    }
+    value
+}
+
+fn raw_str(dict: &Dict, key: &str) -> String {
+    match unwrap_variant(dict.get(key).unwrap_or_else(|| panic!("field '{key}' missing"))) {
+        Value::Str(s) => s.to_string(),
+        other => panic!("field '{key}' is not a string: {other:?}"),
+    }
+}
+
+fn raw_dict(dict: &Dict, key: &str) -> Dict {
+    match unwrap_variant(dict.get(key).unwrap_or_else(|| panic!("field '{key}' missing"))) {
+        Value::Dict(d) => d
+            .iter()
+            .map(|(k, v)| {
+                let Value::Str(k) = k else { panic!("non-string key") };
+                (k.to_string(), OwnedValue::try_from(v.clone()).expect("owned"))
+            })
+            .collect(),
+        other => panic!("field '{key}' is not a dict: {other:?}"),
+    }
+}
+
+/// Wartet höchstens 5 s auf das nächste Signal des Stroms.
+fn assert_signal(iter: SignalIterator<'static>, what: &str) {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut iter = iter;
+        let _ = tx.send(iter.next().is_some());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false),
+        "signal {what} did not arrive"
+    );
+}
+
+#[test]
+fn list_outputs_returns_mock_data() {
+    let bus = PrivateBus::start();
+    let backend = Mock::new();
+    let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    assert_eq!(client.list_outputs().expect("ListOutputs"), fixture());
+}
+
+#[test]
+fn list_outputs_carries_every_contract_field() {
+    let bus = PrivateBus::start();
+    let _server = serve_on(Mock::new(), &bus.address).expect("serve on private bus");
+
+    let raw: Vec<Dict> = bus
+        .raw_proxy()
+        .call("ListOutputs", &())
+        .expect("ListOutputs");
+    assert_eq!(raw.len(), 2);
+    let keys: BTreeSet<&str> = raw[0].keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "current",
+            "description",
+            "enabled",
+            "make",
+            "mode",
+            "model",
+            "name",
+            "position",
+            "refresh",
+            "scale",
+            "serial",
+            "transform",
+            "vrr",
+        ])
+    );
+}
+
+#[test]
+fn get_output_returns_one_output() {
+    let bus = PrivateBus::start();
+    let _server = serve_on(Mock::new(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    assert_eq!(client.get_output("eDP-1").expect("GetOutput"), fixture()[1]);
+}
+
+#[test]
+fn unknown_output_is_no_such_output() {
+    let bus = PrivateBus::start();
+    let _server = serve_on(Mock::new(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    assert!(matches!(
+        client.get_output("HDMI-A-9"),
+        Err(Error::NoSuchOutput(_))
+    ));
+
+    let err = bus
+        .raw_proxy()
+        .call::<_, _, Dict>("GetOutput", &("HDMI-A-9",))
+        .expect_err("unknown output must fail");
+    assert_eq!(
+        method_error_name(&err),
+        "org.hyprland.SmartMonitors1.Error.NoSuchOutput"
+    );
+}
+
+#[test]
+fn unknown_field_is_invalid_args() {
+    let bus = PrivateBus::start();
+    let backend = Mock::new();
+    let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
+
+    let mut fields = Dict::new();
+    fields.insert("bogus".into(), OwnedValue::from(true));
+    let err = bus
+        .raw_proxy()
+        .call::<_, _, ()>("SetOutput", &("DP-5", fields))
+        .expect_err("unknown field must fail");
+
+    assert_eq!(
+        method_error_name(&err),
+        "org.freedesktop.DBus.Error.InvalidArgs"
+    );
+    assert_eq!(backend.calls(), Vec::new(), "backend must not be called");
+}
+
+#[test]
+fn set_output_passes_only_the_given_fields() {
+    let bus = PrivateBus::start();
+    let backend = Mock::new();
+    let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    let patch = OutputPatch {
+        position: Some("1080x0".into()),
+        vrr: Some(true),
+        ..Default::default()
+    };
+    client.set_output("DP-5", &patch).expect("SetOutput");
+
+    assert_eq!(
+        backend.calls(),
+        vec![Call::SetOutput("DP-5".into(), patch)]
+    );
+    // Config bleibt unberührt: nur der Sollwert dieses Aufrufs ist gesetzt.
+    assert_eq!(client.get_output("DP-5").expect("GetOutput").desired.position, "1080x0");
+    assert!(matches!(
+        client.set_output("HDMI-A-9", &OutputPatch::default()),
+        Err(Error::NoSuchOutput(_))
+    ));
+}
+
+#[test]
+fn apply_reload_and_lid_policy_reach_the_backend() {
+    let bus = PrivateBus::start();
+    let backend = Mock::new();
+    let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    client.apply().expect("Apply");
+    client.reload().expect("Reload");
+    client.set_lid_policy("suspend", true).expect("SetLidPolicy");
+
+    assert_eq!(
+        backend.calls(),
+        vec![
+            Call::Apply,
+            Call::Reload,
+            Call::SetLidPolicy("suspend".into(), true),
+        ]
+    );
+}
+
+#[test]
+fn get_status_returns_the_contract_dict() {
+    let bus = PrivateBus::start();
+    let _server = serve_on(Mock::new(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    assert_eq!(
+        client.status().expect("GetStatus"),
+        Status {
+            manager: "shmd".into(),
+            other_manager: false,
+            version: "0.1.0".into(),
+            lid_policy: "suspend".into(),
+            lid_only_without_external: true,
+        }
+    );
+
+    let raw: Dict = bus.raw_proxy().call("GetStatus", &()).expect("GetStatus");
+    assert_eq!(raw_str(&raw, "manager"), "shmd");
+    assert_eq!(raw_str(&raw, "version"), "0.1.0");
+}
+
+#[test]
+fn apply_and_set_output_emit_outputs_changed() {
+    let bus = PrivateBus::start();
+    let _server = serve_on(Mock::new(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    let from_apply = client.outputs_changed().expect("subscribe");
+    client.apply().expect("Apply");
+    assert_signal(from_apply, "OutputsChanged");
+
+    let from_set = client.outputs_changed().expect("subscribe");
+    client
+        .set_output("DP-5", &OutputPatch::default())
+        .expect("SetOutput");
+    assert_signal(from_set, "OutputsChanged");
+}
+
+#[test]
+fn daemon_can_emit_outputs_changed_itself() {
+    let bus = PrivateBus::start();
+    let server = serve_on(Mock::new(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    let signals = client.outputs_changed().expect("subscribe");
+    server.emit_outputs_changed().expect("emit");
+    assert_signal(signals, "OutputsChanged");
+}
+
+#[test]
+fn reload_and_lid_policy_emit_config_changed() {
+    let bus = PrivateBus::start();
+    let server = serve_on(Mock::new(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    let from_reload = client.config_changed().expect("subscribe");
+    client.reload().expect("Reload");
+    assert_signal(from_reload, "ConfigChanged");
+
+    let from_lid = client.config_changed().expect("subscribe");
+    client.set_lid_policy("ignore", false).expect("SetLidPolicy");
+    assert_signal(from_lid, "ConfigChanged");
+
+    let from_daemon = client.config_changed().expect("subscribe");
+    server.emit_config_changed().expect("emit");
+    assert_signal(from_daemon, "ConfigChanged");
+}
+
+#[test]
+fn desired_and_current_travel_separately() {
+    let bus = PrivateBus::start();
+    let _server = serve_on(Mock::new(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    let output = client.get_output("DP-5").expect("GetOutput");
+    assert_eq!(output.desired.position, "0x0");
+    assert_eq!(output.desired.transform, "90");
+    assert_eq!(output.desired.refresh, 60.0);
+    assert_eq!(output.current.position, "0x1");
+    assert_eq!(output.current.transform, "normal");
+    assert_eq!(output.current.refresh, 59.94);
+
+    // Wire: die Sollwerte liegen flach, die Istwerte unter `current`.
+    let raw: Dict = bus
+        .raw_proxy()
+        .call("GetOutput", &("DP-5",))
+        .expect("GetOutput");
+    assert_eq!(raw_str(&raw, "position"), "0x0");
+    assert_eq!(raw_str(&raw, "transform"), "90");
+    let current = raw_dict(&raw, "current");
+    assert_eq!(raw_str(&current, "position"), "0x1");
+    assert_eq!(raw_str(&current, "transform"), "normal");
+}
+
+#[test]
+fn introspection_lists_the_contract_members() {
+    let bus = PrivateBus::start();
+    let _server = serve_on(Mock::new(), &bus.address).expect("serve on private bus");
+
+    let conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
+        .expect("bus address")
+        .build()
+        .expect("connect");
+    let xml: String = Proxy::new_owned(
+        conn,
+        shm_dbus::BUS_NAME,
+        shm_dbus::OBJECT_PATH,
+        "org.freedesktop.DBus.Introspectable",
+    )
+    .expect("proxy")
+    .call("Introspect", &())
+    .expect("Introspect");
+
+    for member in [
+        "ListOutputs",
+        "GetOutput",
+        "SetOutput",
+        "Apply",
+        "Reload",
+        "SetLidPolicy",
+        "GetStatus",
+        "OutputsChanged",
+        "ConfigChanged",
+    ] {
+        assert!(
+            xml.contains(&format!("name=\"{member}\"")),
+            "{member} fehlt in der Introspection:\n{xml}"
+        );
+    }
+    assert!(xml.contains(shm_dbus::INTERFACE_NAME));
+}

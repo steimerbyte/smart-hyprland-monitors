@@ -1,0 +1,12 @@
+[package]
+name = "shm-dbus"
+version = "0.1.0"
+edition = "2024"
+description = "D-Bus interface org.hyprland.SmartMonitors1 for Smart Hyprland Monitors"
+
+[lib]
+name = "shm_dbus"
+path = "src/lib.rs"
+
+[dependencies]
+zbus = "5.19"

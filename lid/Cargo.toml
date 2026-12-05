@@ -1,0 +1,12 @@
+[package]
+name = "lid"
+version = "0.1.0"
+edition = "2024"
+description = "Deckel- und Suspend-Entscheidung fuer Smart Hyprland Monitors (logind ueber D-Bus)"
+
+[lib]
+name = "lid"
+path = "src/lib.rs"
+
+[dependencies]
+zbus = "5"

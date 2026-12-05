@@ -1,0 +1,51 @@
+# Beispiel für ~/.config/smart-hyprland-monitors/config.toml
+#
+# Nicht installiert — nur ein Vorlage. Die Werte entsprechen dem Layout, das kanshi
+# heute im Profil `docked` setzt; beim Übernehmen (M6) kanshi zuerst beenden, sonst
+# bleibt jede Änderung wirkungslos (siehe README, "Erst-Manager-Prüfung").
+
+[[output]]
+# Links aussen, hochkant.
+make = "LG Electronics"
+model = "22EA63"
+serial = "0x01010101"
+position = [0, 0]
+transform = 90
+mode = "preferred"
+
+[[output]]
+# Hauptmonitor.
+make = "Microstep"
+model = "MSI MAG321CQR"
+serial = "KA3H028500188"
+position = [1080, 0]
+mode = "preferred"
+
+[[output]]
+# Rechts aussen, hochkant, gegenläufig gedreht.
+make = "LG Electronics"
+model = "LG FULL HD"
+position = [3640, 0]
+transform = 270
+mode = "preferred"
+
+[[output]]
+# Internes Panel. `enabled` fehlt absichtlich: das Panel wird nicht abgeschaltet,
+# sondern bei geschlossenem Deckel per DPMS dunkel (M2).
+make = "AU Optronics"
+model = "0x229E"
+position = [4720, 0]
+scale = 1
+mode = "preferred"
+
+# Virtuelle Ausgänge melden leere make/model/serial. `model = ""` trifft genau sie:
+#
+# [[output]]
+# model = ""
+# position = [100, 200]
+#
+# Alternativ über den Namen, der ist aber nicht stabil:
+#
+# [[output]]
+# name = "HEADLESS-1"
+# position = [100, 200]

@@ -1,0 +1,24 @@
+[package]
+name = "shm-gui"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "shm_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shm-gui"
+path = "src/main.rs"
+
+[[bin]]
+name = "shm-mock"
+path = "src/bin/shm-mock.rs"
+
+[dependencies]
+gtk4 = { version = "0.11", features = ["v4_6"] }
+libadwaita = { version = "0.9", features = ["v1_3"] }
+zbus = { version = "5.19", features = ["blocking-api"] }
+anyhow = "1"
+async-channel = "2"
+shm-dbus = { path = "../dbus" }
