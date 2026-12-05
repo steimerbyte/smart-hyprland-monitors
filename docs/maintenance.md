@@ -68,16 +68,17 @@ sh tests/e2e-headless.sh     # 0 = bestanden, 77 = übersprungen, 1 = Fehler
 ```
 
 Er startet eine private Hyprland-Instanz, legt virtuelle Ausgänge über
-`hyprctl output create headless` an und prüft: Daemon sieht die Ausgänge, die Regel
-erzeugt eine geplante Abweichung, Hotplug (Abgang und Zugang) wird erkannt.
+`hyprctl output create headless` an und prüft: Daemon sieht die Ausgänge, die Regel wird
+**angewendet** (Scale 1.5 steht danach am Ausgang), Hotplug (Abgang und Zugang) wird
+erkannt, `shm status --json` liefert valides JSON.
 
-**`Apply` bleibt dort SKIP.** Der Test prüft `grep -q position` auf der Statusausgabe — im
-Daemon-Pfad steht `position` aber schon in der Tabellenüberschrift, die Prüfung kann dort also
-nie „ok" melden. Ein SKIP ist nicht bestanden und muss im Bericht als nicht geprüft stehen.
-Gemessen am 2026-12-05 (verschachtelt, Hyprland 0.57.2): der Daemon wendet dort **sehr wohl**
-an und verifiziert es über IPC — `shm apply` meldet dann „Regeln angewendet (ueber shmd)"
-oder ehrlich „Nichts angewendet …". Die GUI-Tests (inkl. `tests/controller.rs` gegen einen Mock
-auf privatem Bus) laufen headless, brauchen aber die GTK-Bibliotheken.
+**Angewendet wird im verschachtelten Betrieb, Hyprland meldet es nur nicht.** Die Änderung
+kommt am Ausgang an (`current.scale == 1.5` nach `shm apply`), aber Hyprland 0.57.2 schickt
+für die Konfiguration **kein** `succeeded`; `shm apply` meldet dann ehrlich „Nichts
+angewendet …" oder den Protokollfehler. Der Test prüft deshalb über das IPC
+(`hyprctl monitors -j`), nicht über die Antwort — und meldet FAIL statt SKIP, wenn die
+Änderung nicht ankommt. Die GUI-Tests (inkl. `tests/controller.rs` gegen einen Mock auf
+privatem Bus) laufen headless, brauchen aber die GTK-Bibliotheken.
 
 ## Grenze: was nur die Workstation kann
 

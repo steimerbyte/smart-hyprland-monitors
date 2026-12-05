@@ -74,8 +74,8 @@ check() { if grep -q -- "$2" <<<"$1"; then echo "  ok   $3"; else echo "  FAIL $
 cat >"$XDG_CONFIG_HOME/smart-hyprland-monitors/config.toml" <<CFG
 [[output]]
 name = "HEADLESS-1"
-position = [100, 0]
-scale = 1.0
+position = [0, 0]
+scale = 1.5
 CFG
 
 hyprctl output create headless >/dev/null 2>&1
@@ -94,7 +94,22 @@ status="$("$BIN/shm" status 2>&1)"
 [ -n "${SHM_E2E_DEBUG:-}" ] && { echo "--- status ---"; echo "$status" | head -8; echo "--- ende ---"; }
 check "$status" "HEADLESS-1" "HEADLESS-1 im Status"
 check "$status" "HEADLESS-2" "HEADLESS-2 im Status"
-check "$status" "position" "Regel erzeugt eine geplante Abweichung"
+
+json="$("$BIN/shm" status --json 2>/dev/null)"
+if command -v jq >/dev/null && [ -n "$json" ]; then
+    if jq -e '.outputs' <<<"$json" >/dev/null 2>&1; then
+        echo "  ok   status --json liefert JSON"
+    else
+        echo "  FAIL status --json liefert kein JSON"; fail=1
+    fi
+    if jq -e '.outputs[] | select(.name == "HEADLESS-1") | .current.scale == 1.5' <<<"$json" >/dev/null 2>&1; then
+        echo "  ok   Regel angewendet (scale 1.5 am Ausgang)"
+    else
+        echo "  FAIL Regel nicht angewendet (scale != 1.5)"; fail=1
+    fi
+else
+    echo "  SKIP JSON-Pruefungen (jq fehlt)"
+fi
 
 echo "Hotplug:"
 hyprctl output remove HEADLESS-2 >/dev/null 2>&1
@@ -112,14 +127,14 @@ check "$status" "HEADLESS-3" "Zugang erkannt"
 
 echo "Apply:"
 apply="$("$BIN/shm" apply 2>&1)"
-status="$("$BIN/shm" status 2>&1)"
-if grep -q "weder succeeded" <<<"$apply"; then
-    echo "  SKIP Apply: verschachtelter Ausgang antwortet nicht — gilt nicht als bestanden"
-elif grep -q "position" <<<"$status"; then
-    echo "  SKIP Apply: Abweichung bleibt trotz Meldung — nicht als bestanden zaehlen"
-    echo "       (${apply//$'\n'/ })"
+json2="$("$BIN/shm" status --json 2>/dev/null)"
+if jq -e '.outputs[] | select(.name == "HEADLESS-1") | .current.scale == 1.5' <<<"$json2" >/dev/null 2>&1; then
+    echo "  ok   Apply angekommen (scale 1.5 am Ausgang)"
+    case "$apply" in
+        *"weder succeeded"*) echo "       Hinweis: Hyprland schickt kein succeeded — verifiziert ueber das IPC" ;;
+    esac
 else
-    echo "  ok   Apply übernommen, keine Abweichung mehr"
+    echo "  FAIL Apply nicht angekommen: ${apply//$'\n'/ }"; fail=1
 fi
 
 [ "$fail" -eq 0 ] && { echo "ERGEBNIS: bestanden"; exit 0; }
