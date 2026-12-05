@@ -73,7 +73,30 @@ NEST_WL="$(ls -t "$RT"/wayland-* 2>/dev/null | grep -v '\.lock$' | head -1)"
 export WAYLAND_DISPLAY="$NEST_WL" HYPRLAND_INSTANCE_SIGNATURE="$SIG"
 
 fail=0
-check() { if grep -q -- "$2" <<<"$1"; then echo "  ok   $3"; else echo "  FAIL $3"; fail=1; fi; }
+# Wartet, bis eine Bedingung gilt (max. 20 s). Hyprland und der Daemon brauchen unter
+# Last ein paar Sekunden — feste Schlafzeiten machen den Lauf unzuverlaessig.
+wait_for() { # $1 = Beschreibung, $2 = Shell-Befehl (Exit 0 = erreicht)
+    local what="$1" cmd="$2" i
+    for i in $(seq 1 40); do
+        if eval "$cmd" >/dev/null 2>&1; then
+            echo "  ok   $what"
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo "  FAIL $what (nach 20 s nicht erreicht)"
+    fail=1
+    return 1
+}
+
+monitor_has() { hyprctl monitors -j 2>/dev/null | grep -q -- "$1"; }
+monitor_gone() { ! hyprctl monitors -j 2>/dev/null | grep -q -- "$1"; }
+status_has() { "$BIN/shm" status 2>&1 | grep -q -- "$1"; }
+status_gone() { ! "$BIN/shm" status 2>&1 | grep -q -- "$1"; }
+scale_applied() {
+    "$BIN/shm" status --json 2>/dev/null \
+        | jq -e '.outputs[] | select(.name == "HEADLESS-1") | .current.scale == 1.5' >/dev/null 2>&1
+}
 
 # Die Regeln weichen absichtlich ab, damit sich Planen pruefen laesst.
 cat >"$XDG_CONFIG_HOME/smart-hyprland-monitors/config.toml" <<CFG
@@ -90,15 +113,14 @@ DAEMON_PID=$!
 sleep 1.5
 
 echo "Ausgänge:"
-out="$(hyprctl monitors -j 2>/dev/null)"
-check "$out" "HEADLESS-1" "HEADLESS-1 angelegt"
-check "$out" "HEADLESS-2" "HEADLESS-2 angelegt"
+wait_for "HEADLESS-1 angelegt" "monitor_has HEADLESS-1"
+wait_for "HEADLESS-2 angelegt" "monitor_has HEADLESS-2"
 
 echo "Daemon sieht die virtuellen Ausgänge:"
 status="$("$BIN/shm" status 2>&1)"
 [ -n "${SHM_E2E_DEBUG:-}" ] && { echo "--- status ---"; echo "$status" | head -8; echo "--- ende ---"; }
-check "$status" "HEADLESS-1" "HEADLESS-1 im Status"
-check "$status" "HEADLESS-2" "HEADLESS-2 im Status"
+wait_for "HEADLESS-1 im Status" "status_has HEADLESS-1"
+wait_for "HEADLESS-2 im Status" "status_has HEADLESS-2"
 
 json="$("$BIN/shm" status --json 2>/dev/null)"
 if command -v jq >/dev/null && [ -n "$json" ]; then
@@ -107,39 +129,92 @@ if command -v jq >/dev/null && [ -n "$json" ]; then
     else
         echo "  FAIL status --json liefert kein JSON"; fail=1
     fi
-    if jq -e '.outputs[] | select(.name == "HEADLESS-1") | .current.scale == 1.5' <<<"$json" >/dev/null 2>&1; then
-        echo "  ok   Regel angewendet (scale 1.5 am Ausgang)"
-    else
-        echo "  FAIL Regel nicht angewendet (scale != 1.5)"; fail=1
-    fi
+    wait_for "Regel angewendet (scale 1.5 am Ausgang)" "scale_applied"
 else
     echo "  SKIP JSON-Pruefungen (jq fehlt)"
 fi
 
 echo "Hotplug:"
 hyprctl output remove HEADLESS-2 >/dev/null 2>&1
-sleep 1
-status="$("$BIN/shm" status 2>&1)"
-if grep -q "HEADLESS-2" <<<"$status"; then
-    echo "  FAIL Abgang nicht erkannt"; fail=1
-else
-    echo "  ok   Abgang erkannt"
-fi
+wait_for "Abgang erkannt" "status_gone HEADLESS-2"
 hyprctl output create headless >/dev/null 2>&1
-sleep 1
-status="$("$BIN/shm" status 2>&1)"
-check "$status" "HEADLESS-3" "Zugang erkannt"
+wait_for "Zugang erkannt" "status_has HEADLESS-3"
 
 echo "Apply:"
 apply="$("$BIN/shm" apply 2>&1)"
-json2="$("$BIN/shm" status --json 2>/dev/null)"
-if jq -e '.outputs[] | select(.name == "HEADLESS-1") | .current.scale == 1.5' <<<"$json2" >/dev/null 2>&1; then
-    echo "  ok   Apply angekommen (scale 1.5 am Ausgang)"
+if wait_for "Apply angekommen (scale 1.5 am Ausgang)" "scale_applied"; then
     case "$apply" in
         *"weder succeeded"*) echo "       Hinweis: Hyprland schickt kein succeeded — verifiziert ueber das IPC" ;;
     esac
 else
-    echo "  FAIL Apply nicht angekommen: ${apply//$'\n'/ }"; fail=1
+    echo "       Apply meldete: ${apply//$'\n'/ }"
+fi
+
+# L1: der Ausgang verschwindet, er wird nicht nur dunkel. Der Deckelpfad schaltet genau so
+# ab; hier wird derselbe wlr-Weg ueber `shm set` geprueft, weil im E2E kein logind da ist.
+echo "Ausgang abschalten (wlr-Ebene):"
+set_out="$("$BIN/shm" set HEADLESS-1 enabled=false 2>&1)"
+disabled() {
+    hyprctl monitors all -j 2>/dev/null \
+        | jq -e '.[] | select(.name == "HEADLESS-1") | .disabled == true' >/dev/null 2>&1
+}
+if wait_for "Ausgang ist disabled (nicht nur dunkel)" "disabled"; then
+    wait_for "Ausgang aus j/monitors verschwunden" "monitor_gone HEADLESS-1"
+else
+    echo "       set meldete: ${set_out//$'\n'/ }"
+fi
+undo="$("$BIN/shm" undo 2>&1)"
+if wait_for "Undo hat den Ausgang zurueckgebracht" "monitor_has HEADLESS-1"; then
+    :
+else
+    echo "       Undo meldete: ${undo//$'\n'/ }"
+fi
+
+# R1: Rettungsmodus — alle Ausgaenge an, Scale 1, nebeneinander, und haltbar in der Config.
+echo "Rettungsmodus:"
+# Der Rettungsmodus wird im Wartefenster erneut angewendet — er ist idempotent.
+rescue_ok() {
+    "$BIN/shm" rescue --json 2>"$RT/rescue.err" >"$RT/rescue.json" || true
+    jq -e '.verified == true' <"$RT/rescue.json" >/dev/null 2>&1
+}
+if wait_for "Rettungsmodus verifiziert (alle Ausgaenge an, Scale 1, kein Ueberlappen)" "rescue_ok"; then
+    :
+elif jq -e '[.outputs[] | select(.current.enabled == false)] | length == 0' <"$RT/rescue.json" >/dev/null 2>&1; then
+    echo "  ok   alle Ausgaenge aktiv, aber Abweichungen:"
+    jq -r '.deviations[]' <"$RT/rescue.json" | sed 's/^/       /'
+else
+    echo "  FAIL Rettungsmodus: $(tr '\n' ' ' <"$RT/rescue.json")"; fail=1
+fi
+if grep -q 'layout = "rescue"' "$XDG_CONFIG_HOME/smart-hyprland-monitors/config.toml"; then
+    echo "  ok   layout = \"rescue\" in der Config (haltbar)"
+else
+    echo "  FAIL layout = \"rescue\" fehlt in der Config"; fail=1
+fi
+if jq -e '.outputs[] | select(.current.scale == 1)' <"$RT/rescue.json" >/dev/null 2>&1; then
+    echo "  ok   Scale 1 am Ausgang"
+else
+    echo "  FAIL Scale ist nicht 1"; fail=1
+fi
+
+# R1: der Rettungsmodus hilft auch, wenn der Daemon klemmt — ohne shmd direkt anwenden.
+echo "Rettungsmodus ohne Daemon:"
+kill "$DAEMON_PID" 2>/dev/null
+wait "$DAEMON_PID" 2>/dev/null
+DAEMON_PID=""
+sleep 1
+rescue2_ok() {
+    "$BIN/shm" rescue --json 2>"$RT/rescue2.err" >"$RT/rescue2.json" || true
+    jq -e '.verified == true' <"$RT/rescue2.json" >/dev/null 2>&1
+}
+if wait_for "Rettungsmodus ohne Daemon angewendet und verifiziert" "rescue2_ok"; then
+    :
+else
+    echo "  FAIL Rettungsmodus ohne Daemon: $(tr '\n' ' ' <"$RT/rescue2.json")"
+fi
+if jq -e '.source == "direct"' <"$RT/rescue2.json" >/dev/null 2>&1; then
+    echo "  ok   direkter Pfad (ohne shmd)"
+else
+    echo "  FAIL Quelle ist nicht direct: $(tr '\n' ' ' <"$RT/rescue2.json")"; fail=1
 fi
 
 [ "$fail" -eq 0 ] && { echo "ERGEBNIS: bestanden"; exit 0; }

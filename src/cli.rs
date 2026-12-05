@@ -32,6 +32,7 @@ shm — Smart Hyprland Monitors
   shm set <ausgang> feld=wert…   einmalig setzen, ohne die Config zu aendern
   shm undo                       letzte angewendete Aenderung zuruecknehmen
   shm explain <ausgang>          warum ein Ausgang so behandelt wird
+  shm rescue [--json]            Rettungsmodus: alle Ausgaenge an, preferred, Scale 1, nebeneinander
   shm doctor [--json]            Sammelpruefung: Daemon, Manager, Config, Inhibitor, Pfade
   shm daemon                     Daemon (Ereignisse beobachten, Regeln anwenden)
   shmd                           dasselbe wie `shm daemon`
@@ -45,7 +46,7 @@ Gemeinsame Schalter:
   --bind-version N     wlr-output-management mit einer kleineren Version binden
   --no-selfcheck       Erst-Manager-Pruefung ueberspringen
   --dry-run            nur zeigen, was `apply` tun wuerde
-  --json               maschinenlesbare Ausgabe (status, doctor)
+  --json               maschinenlesbare Ausgabe (status, doctor, rescue)
   --verbose            Protokoll-Ereignisse nach stderr
 ";
 
@@ -97,6 +98,7 @@ pub fn run(default_cmd: Option<&str>) -> Result<i32, String> {
         "set" => set(&args),
         "undo" => undo(&args),
         "explain" => explain(&args),
+        "rescue" => rescue(&args),
         "doctor" => doctor(&args),
         "daemon" | "run" => daemon(&args),
         "help" => {
@@ -121,6 +123,12 @@ fn load_config(args: &Args) -> Result<Config, String> {
 
 fn connect(args: &Args) -> Result<Client, String> {
     Client::connect(args.verbose, args.bind_version)
+}
+
+/// Deckelzustand aus logind. Nicht lesbar (kein logind) heisst „offen" — dann
+/// unterdrueckt der Plan nichts.
+fn lid_closed() -> bool {
+    lid::lid_closed().unwrap_or(false)
 }
 
 fn warn_other_manager(check: &engine::Check) {
@@ -152,8 +160,13 @@ fn selfcheck(
         return Ok(None);
     }
     let heads = client.heads();
-    let Some(target) = engine::pick_probe_head(config, &heads, ipc) else {
-        println!("Erst-Manager-Pruefung: kein Ausgang mit Regel — nichts zu pruefen");
+    let connected = ipc.monitors_all()?;
+    let with_windows = ipc.monitors_with_windows().unwrap_or_default();
+    let Some(target) = engine::pick_probe_head(config, &heads, &connected, &with_windows) else {
+        println!(
+            "Erst-Manager-Pruefung: uebersprungen — kein aktiver Ausgang mit Regel \
+             (ein vom Deckel abgeschaltetes Panel ist unbrauchbar)"
+        );
         return Ok(None);
     };
     let check = engine::selfcheck(client, ipc, &target)?;
@@ -443,7 +456,7 @@ fn status(args: &Args) -> Result<i32, String> {
     client.refresh()?;
     let heads = client.heads();
     let monitors = ipc.monitors()?;
-    let plan = engine::plan(&config, &heads, &monitors);
+    let plan = engine::plan(&config, &heads, &monitors, lid_closed());
     let protocol = (client.offered_version(), client.bound_version());
 
     if args.json {
@@ -546,7 +559,7 @@ fn apply(args: &Args) -> Result<i32, String> {
         client.refresh()?;
         let heads = client.heads();
         let monitors = ipc.monitors()?;
-        let plan = engine::plan(&config, &heads, &monitors);
+        let plan = engine::plan(&config, &heads, &monitors, lid_closed());
         println!("Trockenlauf:");
         for entry in &plan.entries {
             println!(
@@ -572,6 +585,7 @@ fn apply(args: &Args) -> Result<i32, String> {
         &config,
         &state_path(args),
         effective,
+        lid_closed(),
     ) {
         Ok(reconcile) => reconcile,
         Err(e) => {
@@ -834,6 +848,181 @@ fn print_restored(restored: &[String]) {
     for line in restored {
         println!("  {line}");
     }
+}
+
+/// R1: setzt `[arrange] layout` in der Config, ohne den Rest der Datei anzufassen.
+/// Fehlt die Datei, entsteht eine minimale Config — der Rettungsmodus soll auch helfen,
+/// wenn die Config das Problem ist.
+fn set_layout(path: &std::path::Path, layout: &str) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("Config {}: {e}", path.display())),
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let entry = format!("layout = \"{layout}\"");
+    match lines.iter().position(|line| line.trim() == "[arrange]") {
+        None => {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push("[arrange]".to_string());
+            lines.push(entry);
+        }
+        Some(start) => {
+            let end = lines[start + 1..]
+                .iter()
+                .position(|line| line.trim_start().starts_with('['))
+                .map(|offset| start + 1 + offset)
+                .unwrap_or(lines.len());
+            match lines[start + 1..end]
+                .iter()
+                .position(|line| is_layout_line(line))
+            {
+                Some(offset) => lines[start + 1 + offset] = entry,
+                None => lines.insert(start + 1, entry),
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    std::fs::write(path, out).map_err(|e| format!("Config {}: {e}", path.display()))
+}
+
+/// Gehoert die Zeile zum Schluessel `layout`? (`layout_shift = …` gehoert nicht dazu.)
+fn is_layout_line(line: &str) -> bool {
+    line.split_once('=')
+        .map(|(key, _)| key.trim() == "layout")
+        .unwrap_or(false)
+}
+
+/// R1: Rettungsmodus — jeder angeschlossene Ausgang aktiv, bevorzugter Modus, Scale 1,
+/// nebeneinander ab 0,0. Der Zustand wird haltbar gemacht (`[arrange] layout = "rescue"`),
+/// damit die Regel-Engine ihn beim naechsten Ereignis nicht zurueckdreht. Angewendet wird
+/// ueber `shmd`, wenn er laeuft, sonst direkt; verifiziert wird immer ueber das IPC.
+fn rescue(args: &Args) -> Result<i32, String> {
+    let path = config_path(args);
+    set_layout(&path, "rescue")?;
+    let ipc = Ipc::new()?;
+    // Nur lesen: ein zweiter Manager aendert nichts, die Heads liefern aber die Zielgroessen.
+    let mut client = connect(args)?;
+    client.refresh()?;
+    let heads = client.heads();
+    let before = ipc.monitors_all()?;
+    let target = engine::rescue_changes(&heads, &before);
+
+    let source = match daemon_client() {
+        Some(daemon) => {
+            if args.config.is_some() {
+                eprintln!(
+                    "shm: WARNUNG: shmd liest seine eigene Config — {} wurde geschrieben, \
+                     angewendet wird ueber shmd",
+                    path.display()
+                );
+            }
+            // Die Protokollantwort ist kein Erfolgsbeleg (Hyprland schickt im
+            // verschachtelten Betrieb keine) — entschieden wird ueber das IPC.
+            if let Err(e) = daemon.reload() {
+                eprintln!("shm: shmd meldete einen Fehler: {e}");
+            }
+            "daemon"
+        }
+        None => {
+            let config = load_config(args)?;
+            if let Err(e) = engine::reconcile(
+                &mut client,
+                &ipc,
+                &config,
+                &state_path(args),
+                None,
+                false,
+            ) {
+                eprintln!("shm: {e}");
+            }
+            "direct"
+        }
+    };
+
+    let connected = ipc.monitors_all()?;
+    let deviations = engine::rescue_deviations(&connected);
+    if args.json {
+        print_json(&rescue_json(source, &path, &connected, &target, &deviations))?;
+    } else {
+        println!(
+            "Rettungsmodus ({source}): alle Ausgaenge an, preferred, Scale 1, nebeneinander"
+        );
+        println!("Config: {} — [arrange] layout = \"rescue\"", path.display());
+        for monitor in connected.iter().filter(|m| !engine::is_fallback(&m.name)) {
+            let goal = target.get(&monitor.name);
+            println!(
+                "  {:<12} {}x{}@{:.3}Hz pos {},{} scale {} transform {} — Ziel: pos {},{} scale {}",
+                monitor.name,
+                monitor.width,
+                monitor.height,
+                monitor.refresh_rate,
+                monitor.x,
+                monitor.y,
+                monitor.scale,
+                engine::transform_name(monitor.transform),
+                goal.and_then(|c| c.position).map(|p| p.0).unwrap_or(monitor.x),
+                goal.and_then(|c| c.position).map(|p| p.1).unwrap_or(monitor.y),
+                goal.and_then(|c| c.scale).unwrap_or(monitor.scale),
+            );
+        }
+        if deviations.is_empty() {
+            println!("Verifikation: alle Ausgaenge aktiv, Scale 1, kein Ueberlappen");
+        } else {
+            println!("Verifikation: NICHT erreicht");
+            for deviation in &deviations {
+                println!("  {deviation}");
+            }
+        }
+    }
+    Ok(i32::from(!deviations.is_empty()))
+}
+
+/// R1: `shm rescue --json` — Ausgaenge, Zielwerte und Abweichung.
+fn rescue_json(
+    source: &str,
+    path: &std::path::Path,
+    connected: &[crate::hypr::MonitorInfo],
+    target: &HashMap<String, crate::wlr::HeadChange>,
+    deviations: &[String],
+) -> serde_json::Value {
+    let outputs: Vec<serde_json::Value> = connected
+        .iter()
+        .filter(|m| !engine::is_fallback(&m.name))
+        .map(|m| {
+            let goal = target.get(&m.name);
+            serde_json::json!({
+                "name": m.name,
+                "current": {
+                    "enabled": !m.disabled,
+                    "mode": format!("{}x{}", m.width, m.height),
+                    "refresh": m.refresh_rate,
+                    "position": format!("{},{}", m.x, m.y),
+                    "scale": m.scale,
+                    "transform": engine::transform_name(m.transform),
+                },
+                "target": {
+                    "enabled": goal.and_then(|c| c.enabled),
+                    "mode": goal.map(|_| "preferred"),
+                    "scale": goal.and_then(|c| c.scale),
+                    "position": goal
+                        .and_then(|c| c.position)
+                        .map(|(x, y)| format!("{x},{y}")),
+                    "transform": goal.map(|_| "unveraendert"),
+                },
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "source": source,
+        "config": path.display().to_string(),
+        "outputs": outputs,
+        "deviations": deviations,
+        "verified": deviations.is_empty(),
+    })
 }
 
 /// A4: warum ein Ausgang so behandelt wird.
@@ -1355,7 +1544,7 @@ mod tests {
         .unwrap();
         let heads = vec![head("DP-5")];
         let monitors = vec![monitor("DP-5", 5, 7)];
-        let plan = engine::plan(&config, &heads, &monitors);
+        let plan = engine::plan(&config, &heads, &monitors, false);
         let json = direct_status_json(
             (4, 4),
             &heads,
@@ -1397,7 +1586,7 @@ mod tests {
         dp.make = String::new();
         dp.model = String::new();
         dp.serial = String::new();
-        let plan = engine::plan(&config, &[dp.clone()], &[monitor("DP-5", 0, 0)]);
+        let plan = engine::plan(&config, &[dp.clone()], &[monitor("DP-5", 0, 0)], false);
         let json = direct_status_json(
             (4, 4),
             &[dp],
@@ -1526,5 +1715,47 @@ mod tests {
         assert_eq!(check_inhibitor(&Ok(held)).level, Level::Ok);
         assert_eq!(check_inhibitor(&Ok(vec![])).level, Level::Warn);
         assert_eq!(check_inhibitor(&Err("kein Bus".into())).level, Level::Warn);
+    }
+
+    /// R1: `[arrange] layout` wird gesetzt, ohne den Rest der Config anzufassen.
+    #[test]
+    fn set_layout_writes_the_arrange_section_only() {
+        let dir = std::env::temp_dir().join(format!("shm-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        // Ohne [arrange]: der Abschnitt wird angehaengt.
+        std::fs::write(&path, "[[output]]\nname = \"DP-5\"\n").unwrap();
+        set_layout(&path, "rescue").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[[output]]\nname = \"DP-5\""), "{text}");
+        assert!(text.contains("[arrange]\nlayout = \"rescue\""), "{text}");
+
+        // Vorhandenes Layout wird ersetzt.
+        std::fs::write(
+            &path,
+            "[arrange]\nlayout = \"internal\"\n\n[[output]]\nname = \"DP-5\"\n",
+        )
+        .unwrap();
+        set_layout(&path, "rescue").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("layout = \"rescue\""), "{text}");
+        assert!(!text.contains("internal"), "{text}");
+
+        // [arrange] ohne Layout: die Zeile kommt direkt unter die Kopfzeile.
+        std::fs::write(&path, "[arrange]\n\n[[output]]\nname = \"DP-5\"\n").unwrap();
+        set_layout(&path, "rescue").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[arrange]\nlayout = \"rescue\""), "{text}");
+
+        // Fehlende Datei: eine minimale Config entsteht.
+        let missing = dir.join("neu.toml");
+        set_layout(&missing, "rescue").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&missing).unwrap(),
+            "[arrange]\nlayout = \"rescue\"\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,7 +15,7 @@ Prüfungen und der Rückweg stehen in `M2-M6-BERICHT.md`, die Belege aus der Mac
 
 ```sh
 cargo build          # ohne Root, ohne C-Compiler; libwayland wird per dlopen geladen
-cargo test           # 54 Unit-Tests; dazu dbus/ 13, lid/ 6, gui/ 6
+cargo test           # 99 Unit-Tests; dazu dbus/ 15, lid/ 8, gui/ 6
 sh tests/integration.sh   # Integrationstest gegen einen virtuellen Ausgang
 ```
 
@@ -41,7 +41,8 @@ shm status                                   # muss "einziger Ausgangs-Client" s
 ```
 
 `shmd` hält den `handle-lid-switch`-Inhibitor und entscheidet selbst: bei geschlossenem
-Deckel nur das interne Panel per DPMS aus, wenn ein externer Ausgang aktiv ist — sonst
+Deckel nur das interne Panel aus (der Ausgang verschwindet, s. u.), wenn ein externer Ausgang
+aktiv ist — sonst
 Suspend über `SuspendWithFlags(0x10)` (überspringt fremde Inhibitoren, wie
 `systemctl suspend -i`). Die Deckel-Aktion wird **auch bei Monitor-Ereignissen neu bewertet**
 (`monitoradded`, `monitorremoved`, `focusedmon`): Wird bei geschlossenem Deckel das letzte
@@ -52,8 +53,19 @@ unveränderter Zustand suspendiert nicht erneut. Nach jeder angewendeten Änderu
 abgesetzt den Hook `~/.local/bin/monitor-sync` (Workspace-Rollen, `plugins-init`); ein anderer
 Pfad geht über `SHM_AFTER_APPLY`.
 
+**Der Deckel schaltet den Ausgang ab, er dimmt ihn nicht.** Wird das interne Panel
+ausgeschaltet, geht es auf wlr-Ebene auf `enabled = false`: der Ausgang verschwindet dann in
+Hyprland — keine Fenster landen dort, der Fokus wandert nicht dorthin, er belegt keinen Platz
+im Verbund. DPMS bleibt die Rückfallebene: lässt sich der Ausgang nicht deaktivieren, wird
+wenigstens das Bild dunkel geschaltet. Beides wird über das IPC verifiziert und gemeldet.
+Umgekehrt gilt: solange der Deckel zu ist, schaltet die Regel-Engine das interne Panel **nicht**
+wieder ein — weder B1 noch eine Regel mit `enabled = true`. Der Deckelzustand kommt aus
+logind und fließt in den Plan ein. Deckelgetriebene Änderungen erzeugen keinen
+Undo-Schnappschuss: `shm undo` nimmt die Benutzerentscheidung zurück, nicht den Deckel.
+
 Super+P (`~/.local/bin/display-mode`) schreibt `[arrange] layout` in der Config und ruft
-`shm reload`.
+`shm reload`. Das Skript liegt im Repo unter `packaging/display-mode`; **mehr als drei
+schnelle Drücke** (4 Drücke in 2 Sekunden) lösen den Rettungsmodus aus.
 
 ## Config
 
@@ -64,7 +76,7 @@ Rest nach 0,0. Damit gilt dasselbe Dock-Layout auch ohne Dock.
 # ~/.config/smart-hyprland-monitors/config.toml
 
 [arrange]
-layout = "docked"          # "docked" | "internal" (nur internes Panel)
+layout = "docked"          # "docked" | "internal" (nur internes Panel) | "rescue" (Rettungsmodus)
 
 [lid]
 policy = "suspend"         # "suspend" | "ignore" | "lock-suspend"
@@ -97,14 +109,16 @@ enabled = true
 ## Befehle
 
 ```sh
-shm status                     # Ausgänge, Regeln, geplante Änderungen, Zustandsdatei
-shm status --json              # dasselbe maschinenlesbar (Schlüssel englisch)
+shm status                     # Ausgaenge, Regeln, geplante Aenderungen, Zustandsdatei
+shm status --json              # dasselbe maschinenlesbar (Schluessel englisch)
 shm apply                      # Regeln jetzt anwenden und verifizieren
-shm apply --dry-run            # nur zeigen, was passieren würde
-shm set DP-5 position=0,1      # einmalig setzen, Config bleibt unverändert
-shm undo                       # letzte angewendete Änderung zurücknehmen
+shm apply --dry-run            # nur zeigen, was passieren wuerde
+shm set DP-5 position=0,1      # einmalig setzen, Config bleibt unveraendert
+shm undo                       # letzte angewendete Aenderung zuruecknehmen
 shm explain DP-5               # warum ein Ausgang so behandelt wird
-shm doctor                     # Sammelprüfung (auch --json)
+shm rescue                     # Rettungsmodus: alle Ausgaenge an, preferred, Scale 1, nebeneinander
+shm rescue --json              # dasselbe maschinenlesbar (Ausgaenge, Zielwerte, Abweichung)
+shm doctor                     # Sammelpruefung (auch --json)
 shmd                           # Daemon
 ```
 
@@ -167,6 +181,41 @@ Feldnamen (`position`, `scale`, …), im direkten Pfad die Meldungen des Plans
 `blocked` (Grund eines gesperrten Plans) dazu; `first_manager` ist dann der in der
 Zustandsdatei vermerkte Wert der letzten Erst-Manager-Prüfung.
 
+### `shm rescue`
+
+Der Rettungsmodus für den Fall, dass das Bildschirmbild festgefahren ist: **jeder
+angeschlossene Ausgang** wird eingeschaltet, läuft im bevorzugten Modus (native
+Auflösung) mit Scale 1, behält seinen Transform (hochkant bleibt hochkant) und wird
+**nebeneinander** ab 0,0 gestellt — ohne Überlappung. Die Reihenfolge folgt der aktuellen
+x-Position, bei Gleichstand dem Namen; für die Breite zählt die transformierte Größe (ein um
+90° gedrehter Monitor belegt Höhe × Breite). Hyprlands `FALLBACK` ist weder Ziel noch
+mitgezählt.
+
+```sh
+shm rescue            # anwenden und das Ergebnis melden
+shm rescue --json     # Ausgaenge, Zielwerte und Abweichung maschinenlesbar
+```
+
+Der Zustand wird **haltbar** gemacht: `shm rescue` schreibt `[arrange] layout = "rescue"`
+in die Config und lädt neu. Die Regel-Engine kennt `rescue` als Layout — alle Ausgänge an,
+`preferred`, Scale 1, nebeneinander — und dreht den Rettungszustand beim nächsten Ereignis
+nicht zurück. Von Hand gesetzt ist dasselbe möglich:
+
+```toml
+[arrange]
+layout = "rescue"
+```
+
+Angewendet wird über `shmd`, wenn er läuft, sonst direkt — der Rettungsmodus hilft also
+auch, wenn der Daemon klemmt. Verifiziert wird immer über das IPC (`hyprctl monitors -j`):
+jeder Ausgang aktiv, Scale 1, kein Überlappen. Abweichungen werden gemeldet, nicht
+verschwiegen (Exit `1`).
+
+Ausgelöst wird er über `packaging/display-mode`: **mehr als drei schnelle Drücke** auf
+Super+P (4 Drücke innerhalb von 2 Sekunden) — einzelne Drücke toggeln wie bisher zwischen
+`docked` und `internal`. Gibt es `shm rescue` noch nicht (älteres `shm`), wird wie gewohnt
+getoggt.
+
 ### `shm undo`
 
 Vor jedem Anwenden legt der Daemon einen Schnappschuss der betroffenen Ausgänge in
@@ -214,8 +263,9 @@ unterscheidet.
 
 - **B1 „Letztes Anzeigegerät bleibt an":** Ist das interne Panel (`eDP*`, `LVDS*`, `DSI*`) das
   einzige angeschlossene Anzeigegerät **mit Regel**, wird `enabled = false` für dieses Panel
-  ignoriert — es wird aktiviert. Der Deckelpfad ist davon nicht betroffen (DPMS, nicht
-  `disabled`).
+  ignoriert — es wird aktiviert. Bei **geschlossenem Deckel** greift B1 nicht: der Deckel hat
+  das Panel abgeschaltet, und weder B1 noch eine Regel mit `enabled = true` schalten es wieder
+  ein. Der Deckelzustand kommt aus logind und fließt in den Plan ein.
 - **B2 „Nie alles aus":** Ein Plan, der keinen Ausgang aktiv ließe, wird nicht angewendet. Er
   meldet das als offene Anforderung (`unmet`) mit Grund („nie alles aus: der Plan würde keinen
   Ausgang aktiv lassen (…)"), `shm apply` endet mit Exit `1`, und am Bildschirm ändert sich
@@ -232,11 +282,14 @@ unterscheidet.
   eingeschaltet.
 
   **Dunkle Ausgänge blockieren den Restore nicht.** Ein Ausgang, der per DPMS aus ist, aber
-  noch `enabled` (Deckel zu: das interne Panel), kann die Bedingung „alle aus" nie erfüllen —
-  er würde sie sonst dauerhaft verhindern. Er zählt deshalb nicht mit; wiederhergestellt wird
-  trotzdem, was der gute Zustand aktiv hatte. Ein bereits `disabled` Ausgang bleibt in der
-  Menge, auch wenn Hyprland ihn als dunkel meldet. Ist **kein** verbundener Ausgang übrig, der
-  weder dunkel noch `FALLBACK` ist, gibt es keinen Restore.
+  noch `enabled`, kann die Bedingung „alle aus" nie erfüllen — er würde sie sonst dauerhaft
+  verhindern. Er zählt deshalb nicht mit; wiederhergestellt wird trotzdem, was der gute
+  Zustand aktiv hatte. Ein bereits `disabled` Ausgang bleibt in der Menge, auch wenn Hyprland
+  ihn als dunkel meldet. Ist **kein** verbundener Ausgang übrig, der weder dunkel noch
+  `FALLBACK` ist, gibt es keinen Restore.
+
+  Bei **geschlossenem Deckel** bleibt das interne Panel aus: der Deckel hat es abgeschaltet,
+  der Restore stellt es nicht wieder her.
 
   Grenzen: kein Restore ohne angeschlossenen Ausgang, ohne aktiven Ausgang in der
   Aufzeichnung, und höchstens ein Restore pro Ereignis. Ein Restore, nach dem kein Ausgang

@@ -36,7 +36,9 @@ pub fn run(opts: Options) -> Result<(), String> {
 
     let effective = if opts.selfcheck {
         client.refresh()?;
-        let target = engine::pick_probe_head(&config, &client.heads(), &ipc);
+        let connected = ipc.monitors_all()?;
+        let with_windows = ipc.monitors_with_windows().unwrap_or_default();
+        let target = engine::pick_probe_head(&config, &client.heads(), &connected, &with_windows);
         match target {
             Some(name) => {
                 let check = engine::selfcheck(&mut client, &ipc, &name)?;
@@ -50,7 +52,13 @@ pub fn run(opts: Options) -> Result<(), String> {
                 }
                 Some(check.effective)
             }
-            None => None,
+            None => {
+                eprintln!(
+                    "shmd: Erst-Manager-Pruefung uebersprungen — kein aktiver Ausgang mit \
+                     Regel (ein vom Deckel abgeschaltetes Panel ist unbrauchbar)"
+                );
+                None
+            }
         }
     } else {
         None
@@ -224,9 +232,9 @@ fn lid_loop(service: &Service, last: &LastAction) {
 /// Daemon-Neustart ueberlebt.
 fn lid_change(service: &Service, suspender: &lid::Suspender, last: &LastAction, closed: bool) {
     if !closed {
-        eprintln!("shmd: Deckel auf — Panel an");
-        if let Err(e) = service.panel(true) {
-            eprintln!("shmd: Panel an: {e}");
+        match service.panel(true) {
+            Ok(report) => eprintln!("shmd: Deckel auf — {report}"),
+            Err(e) => eprintln!("shmd: Panel an: {e}"),
         }
         return;
     }
@@ -239,11 +247,10 @@ fn lid_change(service: &Service, suspender: &lid::Suspender, last: &LastAction, 
 fn run_action(service: &Service, suspender: &lid::Suspender, action: lid::Action) {
     match action {
         lid::Action::Nothing => {}
-        lid::Action::PanelOff => {
-            if let Err(e) = service.panel(false) {
-                eprintln!("shmd: Panel aus: {e}");
-            }
-        }
+        lid::Action::PanelOff => match service.panel(false) {
+            Ok(report) => eprintln!("shmd: Panel aus: {report}"),
+            Err(e) => eprintln!("shmd: Panel aus: {e}"),
+        },
         lid::Action::Suspend => {
             if let Err(e) = suspender.suspend() {
                 eprintln!("shmd: Suspend: {e}");

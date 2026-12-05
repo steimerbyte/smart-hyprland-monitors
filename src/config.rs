@@ -30,7 +30,8 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ArrangeSection {
-    /// `docked` (alle Ausgaenge nach Config) oder `internal` (nur das interne Panel).
+    /// `docked` (alle Ausgaenge nach Config), `internal` (nur das interne Panel) oder
+    /// `rescue` (alle Ausgaenge an, preferred, Scale 1, nebeneinander).
     pub layout: Option<String>,
 }
 
@@ -39,11 +40,16 @@ impl ArrangeSection {
         self.layout.as_deref() == Some("internal")
     }
 
+    /// R1: der Rettungsmodus — die Regeln werden nicht angewendet.
+    pub fn rescue(&self) -> bool {
+        self.layout.as_deref() == Some("rescue")
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self.layout.as_deref() {
-            None | Some("docked") | Some("internal") => Ok(()),
+            None | Some("docked") | Some("internal") | Some("rescue") => Ok(()),
             Some(other) => Err(format!(
-                "arrange.layout {other:?}: erlaubt sind \"docked\", \"internal\""
+                "arrange.layout {other:?}: erlaubt sind \"docked\", \"internal\", \"rescue\""
             )),
         }
     }

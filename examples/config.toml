@@ -4,6 +4,13 @@
 # heute im Profil `docked` setzt; beim Übernehmen (M6) kanshi zuerst beenden, sonst
 # bleibt jede Änderung wirkungslos (siehe README, "Erst-Manager-Prüfung").
 
+[arrange]
+# "docked"   — die Ausgänge stehen wie in den Regeln unten
+# "internal" — nur das interne Panel, die externen Ausgänge gehen aus
+# "rescue"   — Rettungsmodus: alle Ausgänge an, bevorzugter Modus, Scale 1,
+#              nebeneinander ab 0,0. `shm rescue` schreibt diesen Wert selbst.
+layout = "docked"
+
 [[output]]
 # Links aussen, hochkant.
 make = "LG Electronics"
@@ -30,8 +37,10 @@ transform = 270
 mode = "preferred"
 
 [[output]]
-# Internes Panel. `enabled` fehlt absichtlich: das Panel wird nicht abgeschaltet,
-# sondern bei geschlossenem Deckel per DPMS dunkel (M2).
+# Internes Panel. `enabled` fehlt absichtlich: die Config schaltet das Panel nicht ab.
+# Bei geschlossenem Deckel schaltet es der Deckelpfad auf wlr-Ebene aus — der Ausgang
+# verschwindet dann in Hyprland (nicht nur dunkel); die Regel-Engine schaltet ihn
+# bei geschlossenem Deckel nicht wieder ein.
 make = "AU Optronics"
 model = "0x229E"
 position = [4720, 0]

@@ -37,7 +37,7 @@ falschen Schlüssen. Gefragt wird die Paketdatenbank (pacman) oder die offiziell
 
 | Kante | Code | Gegenüber | Prüfweg |
 |---|---|---|---|
-| Lua-Dispatcher | `src/service.rs::panel()` — `hl.dsp.dpms({ monitor = "eDP-1", action = "enable"\|"disable" })` | `src/config/lua/LuaBindings.cpp`, `meta/hl.meta.lua` im Hyprland-Tag | Der Klassiker: `hyprctl dispatch dpms off eDP-1` wird zu `hl.dispatch(dpms off eDP-1)` und ist ein Lua-Syntaxfehler, den Hyprland still verwirft. Nur die Tabellenform wirkt. |
+| Lua-Dispatcher | `src/engine.rs::dpms_call()` (Rueckfallebene des Deckelpfads) — `hl.dsp.dpms({ monitor = "eDP-1", action = "enable"\|"disable" })` | `src/config/lua/LuaBindings.cpp`, `meta/hl.meta.lua` im Hyprland-Tag | Der Klassiker: `hyprctl dispatch dpms off eDP-1` wird zu `hl.dispatch(dpms off eDP-1)` und ist ein Lua-Syntaxfehler, den Hyprland still verwirft. Nur die Tabellenform wirkt. |
 | `hyprctl`-JSON | `src/hypr.rs`, `src/service.rs` — Felder `name`, `width`, `height`, `refreshRate`, `x`, `y`, `transform`, `scale`, `disabled`, `dpmsStatus` | Ausgabe von `hyprctl monitors -j` | Feld umbenannt oder entfernt = Ausgang unsichtbar. |
 | Ereignisse | `src/daemon.rs` — `monitoradded`, `monitorremoved`, `focusedmon`, `dpms` | Socket2-Ereignisse von Hyprland | Umbenannt = Daemon reagiert nicht mehr auf Hotplug. |
 | `j/monitors all` | `src/hypr.rs::monitors_all()` — nur für B3 (Restore, wenn alles aus ist) | `hyprctl monitors all -j` | Ohne die inaktiven Ausgänge sieht der Dienst „alles aus" nicht. |
@@ -62,6 +62,20 @@ Sitzung. Dazu kommt `shm doctor`: es prüft Daemon, fremde Manager, Config, logi
 Laufzeitpfade und die Hyprland-Version in einem Lauf (Exit `0` ohne `fail`, `1` mit `fail`)
 und ist damit der erste Griff, wenn auf einer Maschine etwas nicht stimmt.
 
+**Der Rettungsmodus kommt in die Prüfmatrix.** `shm rescue` ist der Notausgang, wenn das
+Bild festgefahren ist — er darf nicht selbst defekt sein. Geprüft wird er ohne Daemon
+(direkter Pfad) und mit Daemon (über `shmd`):
+
+```sh
+shm rescue --json | jq -e '.verified == true'   # 0 = alles angekommen
+shm rescue --json | jq -r '.deviations[]'        # Abweichungen, die bleiben
+```
+
+Zwei Dinge sind dabei getrennt zu prüfen: **der Zustand** (jeder Ausgang aktiv, Scale 1,
+kein Überlappen — über `hyprctl monitors all -j`) und **die Haltbarkeit** (`[arrange]
+layout = "rescue"` steht in der Config, sonst dreht die Regel-Engine den Rettungszustand beim
+nächsten Ereignis zurück). Der E2E-Lauf prüft beides an virtuellen Ausgängen.
+
 Wenn ein Wayland-Host da ist (auf einem Runner `weston --backend=headless`, sonst die
 laufende Sitzung), kommt der E2E-Lauf dazu:
 
@@ -73,6 +87,16 @@ Er startet eine private Hyprland-Instanz, legt virtuelle Ausgänge über
 `hyprctl output create headless` an und prüft: Daemon sieht die Ausgänge, die Regel wird
 **angewendet** (Scale 1.5 steht danach am Ausgang), Hotplug (Abgang und Zugang) wird
 erkannt, `shm status --json` liefert valides JSON.
+
+Seit 0.4.0 kommen zwei Prüfungen dazu:
+
+- **Der Ausgang verschwindet, er wird nicht nur dunkel.** `shm set <ausgang> enabled=false`
+  geht denselben wlr-Weg wie der Deckelpfad; danach muss der Ausgang in `j/monitors all`
+  als `disabled` stehen und in `j/monitors` **fehlen**. `shm undo` bringt ihn zurück.
+- **Der Rettungsmodus.** `shm rescue --json` muss `verified == true` liefern (alle Ausgänge
+  aktiv, Scale 1, kein Überlappen) und `[arrange] layout = "rescue"` in der Config hinterlassen.
+  Ein zweiter Lauf **ohne** `shmd` (der Daemon wird dafür beendet) prüft den direkten Pfad —
+  der Rettungsmodus soll auch helfen, wenn der Daemon klemmt.
 
 **Der E2E-Lauf fasst den System-Bus nicht an.** Er setzt `DBUS_SYSTEM_BUS_ADDRESS` auf den
 privaten Session-Bus von `dbus-run-session`: dort gibt es kein logind, also liest der Daemon
@@ -95,6 +119,11 @@ Release-Notes, nicht als „getestet" in den Bericht:
 
 - Erst-Manager-Probe (`effect=true`), also ob diese Instanz wirklich der einzige Client ist.
 - `hl.dsp.dpms` an einem echten Ausgang, Deckel zu/auf (DPMS + Suspend).
+- **Der Deckel am echten Panel:** seit 0.4.0 verschwindet der Ausgang (`enabled = false`),
+  nicht nur das Bild. Die Grenze bleibt: DPMS am echten Panel ist nur an einer echten Sitzung
+  prüfbar. Zusätzlich zum DPMS wird jetzt aber der **Ausgangszustand** geprüft — `enabled`
+  am Ausgang (IPC), nicht nur `dpmsStatus`. Diese Prüfung ist im E2E an virtuellen Ausgängen
+  möglich und gehört dort hin; am echten Panel bleibt sie offen.
 - Ein Kabel-/Dock-Wechsel mit realen Monitoren (virtueller Hotplug ist im E2E abgedeckt).
 - Ob `apply` auf einem **headless Host** (weston) durchgeht: dort ist es ungetestet, im
   verschachtelten Betrieb antwortet Hyprland nicht.

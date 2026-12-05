@@ -180,7 +180,20 @@ pub fn is_internal(name: &str) -> bool {
 }
 
 /// Bleibt der Ausgang nach dem Plan aktiv? Ohne `enabled` in der Aenderung gilt der Ist-Zustand.
-fn stays_active(entry: &PlanEntry, monitors: &[MonitorInfo]) -> bool {
+fn stays_active(entry: &PlanEntry, monitors: &[MonitorInfo], lid_closed: bool) -> bool {
+    // L1: ein internes Panel, das der Deckel abgeschaltet hat, ist kein Grund, den Plan zu
+    // sperren — der Deckel entscheidet dort, nicht die Config. Steht das Panel noch an,
+    // greift B2 wie sonst.
+    if lid_closed && is_internal(&entry.head) {
+        let off = monitors
+            .iter()
+            .find(|m| m.name == entry.head)
+            .map(|m| m.disabled)
+            .unwrap_or(false);
+        if off {
+            return true;
+        }
+    }
     match entry.change.enabled {
         Some(want) => want,
         None => monitors
@@ -191,7 +204,13 @@ fn stays_active(entry: &PlanEntry, monitors: &[MonitorInfo]) -> bool {
     }
 }
 
-pub fn plan(config: &Config, heads: &[HeadView], monitors: &[MonitorInfo]) -> Plan {
+/// Eintraege aus den Regeln — der Normalfall.
+fn rule_entries(
+    config: &Config,
+    heads: &[HeadView],
+    monitors: &[MonitorInfo],
+    lid_closed: bool,
+) -> Vec<PlanEntry> {
     let mut entries = Vec::new();
     let internal_only = config.arrange.internal();
     let (shift_x, shift_y) = layout_shift(config, heads);
@@ -225,6 +244,12 @@ pub fn plan(config: &Config, heads: &[HeadView], monitors: &[MonitorInfo]) -> Pl
                 if let Some((x, y)) = change.position {
                     change.position = Some((x - shift_x, y - shift_y));
                 }
+                if lid_closed && is_internal(&head.name) && change.enabled == Some(true) {
+                    // L1: der Deckel hat das Panel abgeschaltet — weder B1 noch eine Regel
+                    // mit `enabled = true` schalten es wieder ein. "Nicht anfassen" heisst
+                    // hier: der Deckelpfad entscheidet.
+                    change.enabled = None;
+                }
                 let unmet = unmet(&change, head, current);
                 (change, unmet)
             }
@@ -237,9 +262,256 @@ pub fn plan(config: &Config, heads: &[HeadView], monitors: &[MonitorInfo]) -> Pl
             unmet,
         });
     }
+    entries
+}
+
+/// R1: Transform dreht die Flaeche — 90 und 270 (auch gespiegelt) tauschen Breite und Hoehe.
+pub fn transformed(size: (i32, i32), transform: u32) -> (i32, i32) {
+    if matches!(transform, 1 | 3 | 5 | 7) {
+        (size.1, size.0)
+    } else {
+        size
+    }
+}
+
+/// Groesse, die der Ausgang im Rettungsmodus belegt: bevorzugter Modus, sonst der aktuelle.
+fn rescue_size(head: &HeadView, current: Option<&MonitorInfo>) -> (i32, i32) {
+    wlr::resolve_mode(head, &ModeSel::Preferred)
+        .ok()
+        .or_else(|| head.current_mode.clone())
+        .or_else(|| head.modes.first().cloned())
+        .map(|m| (m.width, m.height))
+        .or_else(|| current.map(|m| (m.width, m.height)))
+        .unwrap_or((0, 0))
+}
+
+/// R1: Zielzustand des Rettungsmodus.
+///
+/// Jeder angeschlossene Ausgang wird aktiv, laeuft im bevorzugten Modus mit Scale 1, behaelt
+/// seinen Transform (die physikalische Anordnung steht dort schon) und steht nebeneinander ab
+/// 0,0 — ohne Ueberlappung. Reihenfolge: aktuelle x-Position, bei Gleichstand der Name.
+/// Fuer die Breite zaehlt die **transformierte** Groesse. Hyprlands `FALLBACK` ist kein Ziel.
+pub fn rescue_changes(
+    heads: &[HeadView],
+    monitors: &[MonitorInfo],
+) -> HashMap<String, HeadChange> {
+    let mut targets: Vec<&HeadView> = heads.iter().filter(|h| !is_fallback(&h.name)).collect();
+    targets.sort_by_key(|head| {
+        let x = monitors
+            .iter()
+            .find(|m| m.name == head.name)
+            .map(|m| m.x)
+            .unwrap_or(head.position.0);
+        (x, head.name.clone())
+    });
+    let mut changes = HashMap::new();
+    let mut x = 0;
+    for head in targets {
+        let current = monitors.iter().find(|m| m.name == head.name);
+        let transform = current.map(|m| m.transform).unwrap_or(head.transform);
+        let (width, _) = transformed(rescue_size(head, current), transform);
+        changes.insert(
+            head.name.clone(),
+            HeadChange {
+                enabled: Some(true),
+                mode: Some(ModeSel::Preferred),
+                scale: Some(1.0),
+                position: Some((x, 0)),
+                ..HeadChange::default()
+            },
+        );
+        x += width;
+    }
+    changes
+}
+
+/// R1: Eintraege des Rettungsmodus. Der Deckel spielt hier keine Rolle — der Rettungsmodus
+/// ist eine ausdrueckliche Benutzeraktion und schaltet alles ein.
+fn rescue_entries(heads: &[HeadView], monitors: &[MonitorInfo]) -> Vec<PlanEntry> {
+    let changes = rescue_changes(heads, monitors);
+    heads
+        .iter()
+        .map(|head| {
+            let current = monitors.iter().find(|m| m.name == head.name);
+            match changes.get(&head.name) {
+                Some(change) => PlanEntry {
+                    head: head.name.clone(),
+                    rule: Some("arrange.layout = \"rescue\"".to_string()),
+                    change: change.clone(),
+                    unmet: unmet(change, head, current),
+                },
+                None => PlanEntry {
+                    head: head.name.clone(),
+                    rule: None,
+                    change: HeadChange::default(),
+                    unmet: Vec::new(),
+                },
+            }
+        })
+        .collect()
+}
+
+/// R1: Abweichungen nach dem Rettungsmodus — jeder echte Ausgang aktiv, Scale 1, kein
+/// Ueberlappen. `connected` kommt aus `j/monitors all`.
+pub fn rescue_deviations(connected: &[MonitorInfo]) -> Vec<String> {
+    let real: Vec<&MonitorInfo> = connected
+        .iter()
+        .filter(|m| !is_fallback(&m.name))
+        .collect();
+    let mut out = Vec::new();
+    for m in &real {
+        if m.disabled {
+            out.push(format!("{}: ausgeschaltet", m.name));
+        } else if (m.scale - 1.0).abs() > 0.001 {
+            out.push(format!("{}: scale {} statt 1", m.name, m.scale));
+        }
+    }
+    let rects: Vec<(&str, i64, i64, i64, i64)> = real
+        .iter()
+        .filter(|m| !m.disabled)
+        .map(|m| {
+            let (width, height) = transformed((m.width, m.height), m.transform);
+            let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+            (
+                m.name.as_str(),
+                i64::from(m.x),
+                i64::from(m.y),
+                (f64::from(width) / scale).round() as i64,
+                (f64::from(height) / scale).round() as i64,
+            )
+        })
+        .collect();
+    for (index, a) in rects.iter().enumerate() {
+        for b in rects.iter().skip(index + 1) {
+            if a.1 < b.1 + b.3 && b.1 < a.1 + a.3 && a.2 < b.2 + b.4 && b.2 < a.2 + a.4 {
+                out.push(format!("{} und {} ueberlappen", a.0, b.0));
+            }
+        }
+    }
+    out
+}
+
+/// L1: Aenderungen des Deckelpfads — das interne Panel auf wlr-Ebene an/aus. Damit
+/// verschwindet der Ausgang in Hyprland (keine Fenster, kein Fokus, kein Platz im Verbund);
+/// DPMS allein schaltet nur das Bild dunkel.
+pub fn panel_changes(heads: &[HeadView], on: bool) -> HashMap<String, HeadChange> {
+    heads
+        .iter()
+        .filter(|h| is_internal(&h.name))
+        .map(|h| {
+            (
+                h.name.clone(),
+                HeadChange {
+                    enabled: Some(on),
+                    ..HeadChange::default()
+                },
+            )
+        })
+        .collect()
+}
+
+/// L1: Ist der Deckelwunsch am Ausgang angekommen? `connected` kommt aus `j/monitors all`.
+pub fn panel_reached(connected: &[MonitorInfo], on: bool) -> bool {
+    connected
+        .iter()
+        .filter(|m| is_internal(&m.name))
+        .all(|m| !m.disabled == on)
+}
+
+/// L1: Hyprland 0.57 uebersetzt `hyprctl dispatch X` nach `hl.dispatch(X)` — nur die
+/// Tabellenform wirkt, `dpms off eDP-1` ist ein Lua-Syntaxfehler (gemessen 2026-12-05).
+pub fn dpms_call(monitor: &str, on: bool) -> String {
+    format!(
+        "hl.dsp.dpms({{ monitor = \"{monitor}\", action = \"{}\" }})",
+        if on { "enable" } else { "disable" }
+    )
+}
+
+/// L1: Der Deckelpfad. Schaltet das interne Panel auf wlr-Ebene und prueft ueber das IPC;
+/// laesst sich der Ausgang nicht deaktivieren, wird wenigstens das Bild per DPMS dunkel
+/// geschaltet. Beides wird verifiziert und gemeldet.
+///
+/// Schreibt bewusst **keinen** Zustand und **keinen** Undo-Schnappschuss: der Deckel ist
+/// keine Benutzerentscheidung, `shm undo` nimmt ihn nicht zurueck (L1.6). Der Zustand wird
+/// beim naechsten `reconcile` neu geschrieben.
+pub fn apply_lid_panel(client: &mut Client, ipc: &Ipc, on: bool) -> Result<String, String> {
+    client.refresh()?;
+    let changes = panel_changes(&client.heads(), on);
+    if changes.is_empty() {
+        return Ok("kein internes Panel angeschlossen — nichts zu schalten".to_string());
+    }
+    let names: Vec<&str> = changes.keys().map(|k| k.as_str()).collect();
+    // Die Protokollantwort ist kein Erfolgsbeleg (Hyprland schickt im verschachtelten
+    // Betrieb gar keine) — entschieden wird ueber das IPC.
+    let applied = apply_changes(client, ipc, &changes);
+    let note = match &applied {
+        Ok(outcome) => format!("Protokoll: {}", outcome.status.as_str()),
+        Err(e) => format!("Protokoll ohne Antwort: {e}"),
+    };
+    let connected = ipc.monitors_all()?;
+    if panel_reached(&connected, on) {
+        if on {
+            // Deckel auf: auch das Bild wieder an — es kann vom Rueckfall dunkel sein.
+            dpms(ipc, true)?;
+        }
+        return Ok(format!(
+            "{} auf wlr-Ebene {} ({note})",
+            names.join(", "),
+            if on { "eingeschaltet" } else { "abgeschaltet" }
+        ));
+    }
+    // Rueckfallebene: der Ausgang liess sich nicht (de)aktivieren.
+    dpms(ipc, on)?;
+    let connected = ipc.monitors_all()?;
+    let dark = connected
+        .iter()
+        .filter(|m| is_internal(&m.name) && !m.disabled)
+        .all(|m| m.dpms == on);
+    if dark {
+        return Ok(format!(
+            "{} liess sich nicht {} — DPMS-Rueckfallebene: Bild ist {} ({note})",
+            names.join(", "),
+            if on { "einschalten" } else { "abschalten" },
+            if on { "an" } else { "dunkel" }
+        ));
+    }
+    Err(format!(
+        "{} weder auf wlr-Ebene noch per DPMS {} ({note})",
+        names.join(", "),
+        if on { "einzuschalten" } else { "abzuschalten" }
+    ))
+}
+
+/// DPMS am internen Panel (nur an aktiven Ausgaengen) — die Rueckfallebene des Deckelpfads.
+fn dpms(ipc: &Ipc, on: bool) -> Result<(), String> {
+    for monitor in ipc
+        .monitors()?
+        .iter()
+        .filter(|m| is_internal(&m.name) && !m.disabled)
+    {
+        ipc.dispatch(&dpms_call(&monitor.name, on))
+            .map_err(|e| format!("DPMS {}: {e}", monitor.name))?;
+    }
+    Ok(())
+}
+
+pub fn plan(
+    config: &Config,
+    heads: &[HeadView],
+    monitors: &[MonitorInfo],
+    lid_closed: bool,
+) -> Plan {
+    let mut entries = if config.arrange.rescue() {
+        rescue_entries(heads, monitors)
+    } else {
+        rule_entries(config, heads, monitors, lid_closed)
+    };
 
     // B2: ein Plan, der keinen Ausgang aktiv laesst, wird nicht angewendet.
-    let blocked = if entries.iter().any(|e| stays_active(e, monitors)) {
+    let blocked = if entries
+        .iter()
+        .any(|e| stays_active(e, monitors, lid_closed))
+    {
         None
     } else {
         let names: Vec<&str> = entries.iter().map(|e| e.head.as_str()).collect();
@@ -408,12 +680,19 @@ pub fn selfcheck(client: &mut Client, ipc: &Ipc, target: &str) -> Result<Check, 
     })
 }
 
-/// Head fuer die Pruefung: bevorzugt ein Ausgang mit Regel und ohne Fenster.
-pub fn pick_probe_head(config: &Config, heads: &[HeadView], ipc: &Ipc) -> Option<String> {
-    let with_windows = ipc.monitors_with_windows().unwrap_or_default();
+/// Head fuer die Pruefung: bevorzugt ein Ausgang mit Regel, der aktiv ist und keine Fenster
+/// traegt. Ein vom Deckel abgeschaltetes Panel ist unbrauchbar — die Probe nimmt dann einen
+/// anderen Ausgang; gibt es keinen, wird sie uebersprungen (der Aufrufer meldet das).
+pub fn pick_probe_head(
+    config: &Config,
+    heads: &[HeadView],
+    connected: &[MonitorInfo],
+    with_windows: &[String],
+) -> Option<String> {
     let covered: Vec<&HeadView> = heads
         .iter()
         .filter(|h| config.rule_for(&h.head_id()).is_some())
+        .filter(|h| connected.iter().any(|m| m.name == h.name && !m.disabled))
         .collect();
     covered
         .iter()
@@ -598,14 +877,19 @@ pub fn restore_had_effect(after: &[MonitorInfo]) -> bool {
 /// B3: Aenderungen, die den letzten guten Zustand wiederherstellen.
 ///
 /// `None`, wenn es nichts wiederherzustellen gibt: kein verifizierter aktiver Ausgang
-/// unter den verbundenen — dann kaempft der Dienst nicht gegen die eigene Config.
+/// unter den verbundenen — dann kaempft der Dienst nicht gegen die eigene Config. Bei
+/// geschlossenem Deckel bleibt das interne Panel aus: der Deckel hat es abgeschaltet (L1).
 pub fn restore_changes(
     state: &StateFile,
     connected: &[MonitorInfo],
+    lid_closed: bool,
 ) -> Option<HashMap<String, HeadChange>> {
     let mut changes = HashMap::new();
     for out in &state.outputs {
         if !out.enabled || out.verified_at.is_none() || is_fallback(&out.name) {
+            continue;
+        }
+        if lid_closed && is_internal(&out.name) {
             continue;
         }
         if !connected.iter().any(|m| m.name == out.name) {
@@ -838,17 +1122,21 @@ pub struct Reconcile {
 }
 
 /// Regeln gegen den Ist-Zustand halten; schreibt immer den Zustand.
+///
+/// `lid_closed` kommt aus logind: bei geschlossenem Deckel schaltet der Plan das interne
+/// Panel nicht wieder ein (L1).
 pub fn reconcile(
     client: &mut Client,
     ipc: &Ipc,
     config: &Config,
     state_path: &Path,
     effective: Option<bool>,
+    lid_closed: bool,
 ) -> Result<Reconcile, String> {
     client.refresh()?;
     let heads = client.heads();
     let monitors = ipc.monitors()?;
-    let plan = plan(config, &heads, &monitors);
+    let plan = plan(config, &heads, &monitors, lid_closed);
 
     // Der letzte Schnappschuss bleibt stehen, solange nichts angewendet wird.
     let previous_state = StateFile::read(state_path).ok();
@@ -987,7 +1275,7 @@ position = [4720, 0]
         panel.serial = String::new();
         let external = head("DP-5");
 
-        let plan = plan(&config, &[external, panel], &[]);
+        let plan = plan(&config, &[external, panel], &[], false);
         let dp5 = plan.entries.iter().find(|e| e.head == "DP-5").unwrap();
         assert_eq!(dp5.change.enabled, Some(false));
         let edp = plan.entries.iter().find(|e| e.head == "eDP-1").unwrap();
@@ -1022,7 +1310,7 @@ position = [4720, 0]
 
         // Nur das Panel: die rechte Kante 4720 wird zur linken.
         assert_eq!(layout_shift(&config, &[panel.clone()]), (4720, 0));
-        let plan = plan(&config, &[panel.clone()], &[]);
+        let plan = plan(&config, &[panel.clone()], &[], false);
         let entry = plan.entries.iter().find(|e| e.head == "eDP-1").unwrap();
         assert_eq!(entry.change.position, Some((0, 0)));
 
@@ -1138,7 +1426,7 @@ position = [4720, 0]
             h
         }];
         let monitors = vec![monitor("DP-5", 0, 0), monitor("HDMI-A-1", 1080, 0)];
-        let plan = plan(&config, &heads, &monitors);
+        let plan = plan(&config, &heads, &monitors, false);
         assert!(plan.needs_apply());
         let changes = plan.changes();
         assert_eq!(changes.len(), 1, "nur der abweichende Head: {changes:?}");
@@ -1151,7 +1439,7 @@ position = [4720, 0]
         let config = Config::parse("[[output]]\nmake = \"Microstep\"\n", Path::new("/tmp/t.toml"))
             .unwrap();
         let heads = vec![head("DP-5")];
-        let plan = plan(&config, &heads, &[monitor("DP-5", 0, 0)]);
+        let plan = plan(&config, &heads, &[monitor("DP-5", 0, 0)], false);
         assert!(!plan.needs_apply());
         assert_eq!(plan.entries[0].rule, None);
         assert!(plan.changes().is_empty());
@@ -1319,7 +1607,7 @@ position = [4720, 0]
         panel.model = String::new();
         panel.serial = String::new();
         // Ein externer Ausgang ohne Regel aendert nichts an B1.
-        let plan = plan(&config, &[panel.clone(), head("DP-5")], &[monitor("eDP-1", 0, 0)]);
+        let plan = plan(&config, &[panel.clone(), head("DP-5")], &[monitor("eDP-1", 0, 0)], false);
         let entry = plan.entries.iter().find(|e| e.head == "eDP-1").unwrap();
         assert_eq!(entry.change.enabled, Some(true), "Panel muss an bleiben");
         assert_eq!(plan.blocked, None);
@@ -1342,6 +1630,7 @@ position = [4720, 0]
             &config,
             &[panel, head("DP-5")],
             &[monitor("eDP-1", 0, 0), monitor("DP-5", 0, 0)],
+            false,
         );
         let entry = plan.entries.iter().find(|e| e.head == "eDP-1").unwrap();
         assert_eq!(entry.change.enabled, Some(false));
@@ -1365,6 +1654,7 @@ position = [4720, 0]
             &config,
             &[panel, head("DP-5")],
             &[monitor("eDP-1", 0, 0), monitor("DP-5", 0, 0)],
+            false,
         );
         assert!(plan.blocked.is_some(), "Plan muss gesperrt sein: {plan:?}");
         assert!(!plan.needs_apply(), "gesperrter Plan wird nicht angewendet");
@@ -1390,6 +1680,7 @@ position = [4720, 0]
             &config,
             &[head("DP-5"), head("HDMI-A-1")],
             &[monitor("DP-5", 0, 0), monitor("HDMI-A-1", 0, 0)],
+            false,
         );
         assert_eq!(plan.blocked, None);
         assert!(plan.needs_apply());
@@ -1507,22 +1798,22 @@ position = [4720, 0]
         let state = state_with;
         let connected = vec![off("DP-5")];
 
-        assert!(restore_changes(&state(vec![recorded("DP-5", true, true)]), &connected).is_some());
+        assert!(restore_changes(&state(vec![recorded("DP-5", true, true)]), &connected, false).is_some());
         assert!(
-            restore_changes(&state(vec![recorded("DP-5", true, false)]), &connected).is_none(),
+            restore_changes(&state(vec![recorded("DP-5", true, false)]), &connected, false).is_none(),
             "nicht verifiziert heisst kein guter Zustand"
         );
         assert!(
-            restore_changes(&state(vec![recorded("DP-5", false, true)]), &connected).is_none(),
+            restore_changes(&state(vec![recorded("DP-5", false, true)]), &connected, false).is_none(),
             "Aufzeichnung ohne aktiven Ausgang"
         );
         assert!(
-            restore_changes(&state(vec![recorded("HDMI-A-1", true, true)]), &connected).is_none(),
+            restore_changes(&state(vec![recorded("HDMI-A-1", true, true)]), &connected, false).is_none(),
             "nicht angeschlossen"
         );
-        assert!(restore_changes(&state(vec![]), &connected).is_none());
+        assert!(restore_changes(&state(vec![]), &connected, false).is_none());
         assert!(
-            restore_changes(&state(vec![recorded("FALLBACK", true, true)]), &connected).is_none(),
+            restore_changes(&state(vec![recorded("FALLBACK", true, true)]), &connected, false).is_none(),
             "Hyprlands FALLBACK ist kein Wiederherstellungsziel"
         );
     }
@@ -1531,7 +1822,7 @@ position = [4720, 0]
     #[test]
     fn restore_rebuilds_the_recorded_values() {
         let state = state_with(vec![recorded("DP-5", true, true)]);
-        let changes = restore_changes(&state, &[off("DP-5")]).unwrap();
+        let changes = restore_changes(&state, &[off("DP-5")], false).unwrap();
         let change = &changes["DP-5"];
         assert_eq!(change.enabled, Some(true));
         assert_eq!(change.position, Some((100, 0)));
@@ -1651,5 +1942,308 @@ position = [4720, 0]
         );
         assert!(explanation.internal);
         assert!(explanation.lid.contains("Suspend"), "{}", explanation.lid);
+    }
+
+    // ---------------------------------------------------------------- L1: Deckel
+
+    /// Monitor mit voller Geometrie — der Rettungsmodus rechnet mit Transform und Scale.
+    fn mon(
+        name: &str,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        transform: u32,
+        scale: f64,
+    ) -> MonitorInfo {
+        serde_json::from_str(&format!(
+            r#"{{"id":1,"name":"{name}","width":{width},"height":{height},"refreshRate":60.0,
+                 "x":{x},"y":{y},"transform":{transform},"scale":{scale},"disabled":false,"vrr":false}}"#
+        ))
+        .unwrap()
+    }
+
+    fn panel_head() -> HeadView {
+        let mut panel = head("eDP-1");
+        panel.make = String::new();
+        panel.model = String::new();
+        panel.serial = String::new();
+        panel
+    }
+
+    /// L1: Der Deckel schaltet den internen Ausgang auf wlr-Ebene ab — der Ausgang
+    /// verschwindet, das Bild wird nicht nur dunkel.
+    #[test]
+    fn a_closed_lid_switches_the_internal_output_off() {
+        let changes = panel_changes(&[panel_head(), head("DP-5")], false);
+        assert_eq!(changes.len(), 1, "nur das interne Panel wird geschaltet");
+        assert_eq!(
+            changes["eDP-1"].enabled,
+            Some(false),
+            "der Ausgang wird abgeschaltet, nicht nur dunkel"
+        );
+        assert!(
+            !changes.contains_key("DP-5"),
+            "externe Ausgaenge fasst der Deckel nicht an"
+        );
+    }
+
+    /// L1: Der Wunsch gilt als erreicht, wenn das IPC den Ausgang als `disabled` meldet.
+    /// Ein nur dunkles Panel (DPMS) reicht nicht.
+    #[test]
+    fn the_lid_want_counts_as_reached_only_when_the_output_is_disabled() {
+        assert!(panel_reached(&[off("eDP-1"), monitor("DP-5", 0, 0)], false));
+        assert!(
+            !panel_reached(&[dark("eDP-1"), monitor("DP-5", 0, 0)], false),
+            "DPMS allein schaltet den Ausgang nicht ab"
+        );
+        assert!(panel_reached(&[monitor("eDP-1", 0, 0)], true));
+        assert!(!panel_reached(&[off("eDP-1")], true));
+    }
+
+    /// L1: Beim Oeffnen kommt der Ausgang zurueck und das Bild wieder an.
+    #[test]
+    fn an_open_lid_switches_the_output_and_the_picture_on() {
+        let changes = panel_changes(&[panel_head()], true);
+        assert_eq!(changes["eDP-1"].enabled, Some(true));
+        assert!(panel_reached(&[monitor("eDP-1", 0, 0)], true));
+        // Hyprland 0.57 uebersetzt `hyprctl dispatch X` nach `hl.dispatch(X)` — nur die
+        // Tabellenform wirkt.
+        assert!(dpms_call("eDP-1", true).contains("action = \"enable\""));
+        assert!(dpms_call("eDP-1", false).contains("action = \"disable\""));
+        assert!(dpms_call("eDP-1", false).starts_with("hl.dsp.dpms({"));
+    }
+
+    /// L1: Die Regel-Engine dreht ein vom Deckel abgeschaltetes Panel nicht wieder ein —
+    /// weder B1 noch eine Regel mit `enabled = true`.
+    #[test]
+    fn a_closed_lid_keeps_the_panel_off_against_b1_and_against_rules() {
+        // B1: das Panel ist das einzige Anzeigegeraet mit Regel, die Regel sagt `false`.
+        let b1 = Config::parse(
+            "[[output]]\nname = \"eDP-1\"\nenabled = false\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let closed = plan(&b1, &[panel_head()], &[off("eDP-1")], true);
+        let entry = closed.entries.iter().find(|e| e.head == "eDP-1").unwrap();
+        assert_eq!(
+            entry.change.enabled, None,
+            "B1 schaltet das vom Deckel abgeschaltete Panel nicht wieder ein"
+        );
+        assert_eq!(closed.blocked, None, "der Deckel sperrt den Plan nicht");
+        assert!(!closed.needs_apply());
+
+        // Eine Regel mit `enabled = true` schaltet es ebenfalls nicht ein.
+        let on = Config::parse(
+            "[[output]]\nname = \"eDP-1\"\nenabled = true\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let closed = plan(&on, &[panel_head()], &[off("eDP-1")], true);
+        assert_eq!(closed.entries[0].change.enabled, None);
+        assert!(!closed.needs_apply());
+        // Deckel offen: dieselbe Regel schaltet ein.
+        let open = plan(&on, &[panel_head()], &[off("eDP-1")], false);
+        assert_eq!(open.entries[0].change.enabled, Some(true));
+        assert!(open.needs_apply());
+    }
+
+    /// L1: Der Deckel entschuldigt den Plan nur, wenn er das Panel wirklich abgeschaltet
+    /// hat. Steht das Panel noch an, greift B2 wie sonst — der Deckel darf die
+    /// „nie alles aus"-Sperre nicht aufweichen.
+    #[test]
+    fn the_lid_only_excuses_the_plan_when_the_panel_really_is_off() {
+        // Zwei Ausgaenge, beide wollen aus — sonst greift B1 und der Plan laesst das
+        // Panel (das einzige Anzeigegeraet mit Regel) an.
+        let config = Config::parse(
+            "[[output]]\nname = \"eDP-1\"\nenabled = false\n\n\
+             [[output]]\nname = \"DP-5\"\nenabled = false\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let heads = vec![panel_head(), head("DP-5")];
+        // Panel aus (vom Deckel): der Plan wird nicht gesperrt.
+        let closed = plan(
+            &config,
+            &heads,
+            &[off("eDP-1"), off("DP-5")],
+            true,
+        );
+        assert_eq!(closed.blocked, None, "der Deckel sperrt den Plan nicht");
+        // Panel steht noch an: B2 sperrt den Plan wie ohne Deckel.
+        let closed = plan(
+            &config,
+            &heads,
+            &[monitor("eDP-1", 0, 0), off("DP-5")],
+            true,
+        );
+        assert!(
+            closed.blocked.is_some(),
+            "der Deckel darf B2 nicht aufweichen: {closed:?}"
+        );
+    }
+
+    /// L1: Die Erst-Manager-Probe nimmt einen anderen Ausgang — ein abgeschaltetes Panel
+    /// ist unbrauchbar. Gibt es keinen, wird die Probe uebersprungen.
+    #[test]
+    fn the_probe_skips_an_output_the_lid_switched_off() {
+        let config = Config::parse(
+            "[[output]]\nname = \"eDP-1\"\n\n[[output]]\nname = \"DP-5\"\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let heads = vec![panel_head(), head("DP-5")];
+        assert_eq!(
+            pick_probe_head(
+                &config,
+                &heads,
+                &[off("eDP-1"), monitor("DP-5", 0, 0)],
+                &[]
+            ),
+            Some("DP-5".to_string())
+        );
+        assert_eq!(
+            pick_probe_head(&config, &[panel_head()], &[off("eDP-1")], &[]),
+            None,
+            "nur ein abgeschaltetes Panel — die Probe wird uebersprungen"
+        );
+    }
+
+    /// L1: Bei geschlossenem Deckel stellt der Restore das interne Panel nicht wieder her.
+    #[test]
+    fn the_restore_leaves_the_panel_off_while_the_lid_is_closed() {
+        let state = state_with(vec![
+            recorded("eDP-1", true, true),
+            recorded("DP-5", true, true),
+        ]);
+        let connected = vec![off("eDP-1"), off("DP-5")];
+        let changes = restore_changes(&state, &connected, true).unwrap();
+        assert!(
+            !changes.contains_key("eDP-1"),
+            "der Deckel hat das Panel abgeschaltet: {changes:?}"
+        );
+        assert!(changes.contains_key("DP-5"));
+    }
+
+    // ---------------------------------------------------------------- R1: Rettungsmodus
+
+    /// R1: Alle Ausgaenge an, preferred, Scale 1, nebeneinander ab 0,0 — Transform bleibt.
+    #[test]
+    fn the_rescue_mode_switches_everything_on_side_by_side() {
+        let mut dp = head("DP-5");
+        dp.transform = 0;
+        let mut hdmi = head("HDMI-A-1");
+        hdmi.transform = 0;
+        // HDMI-A-1 steht links (x = 0), DP-5 rechts (x = 500) — die Reihenfolge folgt x.
+        let monitors = vec![mon("DP-5", 500, 0, 1920, 1080, 0, 1.0), mon("HDMI-A-1", 0, 0, 1280, 720, 0, 1.0)];
+        let changes = rescue_changes(&[dp, hdmi], &monitors);
+
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes["HDMI-A-1"].enabled, Some(true));
+        assert_eq!(changes["DP-5"].enabled, Some(true));
+        assert_eq!(changes["DP-5"].scale, Some(1.0));
+        assert_eq!(changes["DP-5"].mode, Some(ModeSel::Preferred));
+        assert_eq!(changes["DP-5"].transform, None, "der Transform bleibt unveraendert");
+        assert_eq!(changes["HDMI-A-1"].position, Some((0, 0)), "der erste Ausgang bei 0,0");
+        assert_eq!(
+            changes["DP-5"].position,
+            Some((1920, 0)),
+            "nebeneinander, ohne Ueberlappung — HDMI-A-1 belegt 1920 (preferred)"
+        );
+    }
+
+    /// R1: Ein hochkant gedrehter Ausgang belegt Breite = Hoehe.
+    #[test]
+    fn a_rotated_output_takes_its_height_as_width() {
+        let mut dp = head("DP-5");
+        dp.transform = 1;
+        let monitors = vec![mon("DP-5", 0, 0, 1920, 1080, 1, 1.0)];
+        let changes = rescue_changes(&[dp.clone()], &monitors);
+        assert_eq!(changes["DP-5"].position, Some((0, 0)));
+
+        // Zwei Ausgaenge: der hochkante belegt 1080 in der Breite.
+        let mut hdmi = head("HDMI-A-1");
+        hdmi.transform = 0;
+        let both = vec![
+            mon("DP-5", 0, 0, 1920, 1080, 1, 1.0),
+            mon("HDMI-A-1", 2000, 0, 1280, 720, 0, 1.0),
+        ];
+        let changes = rescue_changes(&[dp, hdmi], &both);
+        assert_eq!(
+            changes["HDMI-A-1"].position,
+            Some((1080, 0)),
+            "der hochkante Ausgang belegt 1080 (Hoehe) in der Breite"
+        );
+    }
+
+    /// R1: Hyprlands `FALLBACK` ist weder Ziel noch mitgezaehlt.
+    #[test]
+    fn the_fallback_output_is_neither_a_target_nor_counted() {
+        let mut fallback = head("FALLBACK");
+        fallback.transform = 0;
+        let monitors = vec![
+            mon("DP-5", 0, 0, 1920, 1080, 0, 1.0),
+            mon("FALLBACK", 1920, 0, 1920, 1080, 0, 1.0),
+        ];
+        let changes = rescue_changes(&[head("DP-5"), fallback], &monitors);
+        assert!(!changes.contains_key("FALLBACK"), "FALLBACK ist kein Ziel");
+        assert_eq!(changes.len(), 1);
+
+        let deviations = rescue_deviations(&monitors);
+        assert!(
+            deviations.is_empty(),
+            "FALLBACK wird nicht mitgezaehlt: {deviations:?}"
+        );
+    }
+
+    /// R1: Die Abweichungen werden benannt — ausgeschaltet, Scale falsch, Ueberlappung.
+    #[test]
+    fn the_rescue_mode_reports_its_deviations() {
+        let mut scaled = mon("DP-5", 0, 0, 1920, 1080, 0, 1.5);
+        scaled.scale = 1.5;
+        let mut overlapping = mon("HDMI-A-1", 100, 0, 1920, 1080, 0, 1.0);
+        overlapping.disabled = false;
+        let deviations = rescue_deviations(&[scaled, overlapping]);
+        assert!(
+            deviations.iter().any(|d| d.contains("scale 1.5")),
+            "{deviations:?}"
+        );
+        assert!(
+            deviations.iter().any(|d| d.contains("ueberlappen")),
+            "{deviations:?}"
+        );
+
+        let mut off = mon("DP-5", 0, 0, 1920, 1080, 0, 1.0);
+        off.disabled = true;
+        let deviations = rescue_deviations(&[off]);
+        assert_eq!(deviations, vec!["DP-5: ausgeschaltet".to_string()]);
+    }
+
+    /// R1: `layout = "rescue"` schaltet alle an und ordnet nebeneinander — die Regeln
+    /// werden nicht angewendet, der Rettungszustand bleibt.
+    #[test]
+    fn the_rescue_layout_overrides_the_rules() {
+        let config = Config::parse(
+            "[arrange]\nlayout = \"rescue\"\n\n[[output]]\nname = \"eDP-1\"\nenabled = false\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let mut dp = head("DP-5");
+        dp.transform = 0;
+        let mut hdmi = head("HDMI-A-1");
+        hdmi.transform = 0;
+        let monitors = vec![
+            mon("DP-5", 500, 0, 1920, 1080, 0, 1.0),
+            mon("HDMI-A-1", 0, 0, 1280, 720, 0, 1.0),
+        ];
+        let plan = plan(&config, &[dp, hdmi], &monitors, false);
+        assert_eq!(plan.blocked, None);
+        let hdmi_entry = plan.entries.iter().find(|e| e.head == "HDMI-A-1").unwrap();
+        assert_eq!(hdmi_entry.change.enabled, Some(true), "die Regel `enabled = false` gilt nicht");
+        assert_eq!(hdmi_entry.change.scale, Some(1.0));
+        assert_eq!(hdmi_entry.change.position, Some((0, 0)));
+        let dp_entry = plan.entries.iter().find(|e| e.head == "DP-5").unwrap();
+        assert_eq!(dp_entry.change.position, Some((1920, 0)));
+        assert!(plan.needs_apply());
     }
 }

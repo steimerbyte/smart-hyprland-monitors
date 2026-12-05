@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Bildschirmmodus umschalten - Windows+P-Ersatz, mit Rettungsmodus.
+#
+#   display-mode            toggelt "nur intern" <-> "Dock-Layout"
+#   display-mode intern     nur internes Panel (externe aus, Panel nach 0,0)
+#   display-mode alle       Dock-Layout aus der Config
+#   display-mode rescue     Rettungsmodus (alle Ausgaenge an, preferred, Scale 1, nebeneinander)
+#
+# Koppelung an die Taste: Hyprland bindet Super+P an dieses Skript, zum Beispiel
+#
+#   hl.bind(mainMod .. " + P", hl.dsp.exec_cmd("$HOME/.local/bin/display-mode toggle"))
+#
+# Mehr als drei schnelle Druecke (4 Druecke innerhalb von 2 Sekunden) loesen den
+# Rettungsmodus aus: `shm rescue` schaltet alle erkannten Monitore ein, nimmt den
+# bevorzugten Modus, Scale 1 und stellt sie nebeneinander. Ein einzelner Druck toggelt
+# wie gewohnt. Gibt es `shm rescue` noch nicht (aelteres shm), wird wie gewohnt getoggt.
+#
+# Der Modus steht in ~/.config/smart-hyprland-monitors/config.toml ([arrange] layout);
+# diese Datei ist die einzige Quelle, damit der Modus Neustarts ueberlebt.
+# shmd liest sie bei `shm reload` neu und wendet sie an.
+#
+# Die Ersetzung laeuft nur im [arrange]-Abschnitt: `mode` in den Ausgangs-Regeln ist
+# die Aufloesung und darf hier nicht angefasst werden.
+set -u
+
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/smart-hyprland-monitors/config.toml"
+SHM="$HOME/.local/bin/shm"
+STATE="${XDG_RUNTIME_DIR:-/tmp}/display-mode.count"
+
+say() { notify-send "Bildschirmmodus" "$1" 2>/dev/null || echo "$1" >&2; }
+
+current() {
+    [ -f "$CONF" ] || return 0
+    sed -n '/^\[arrange\]/,/^\[/ s/^layout *= *"\([a-z]*\)"/\1/p' "$CONF" | head -1
+}
+
+set_mode() { # $1 = docked | internal
+    if [ ! -f "$CONF" ] || [ -z "$(sed -n '/^\[arrange\]/,/^\[/ p' "$CONF")" ]; then
+        printf '\n[arrange]\nlayout = "%s"\n' "$1" >> "$CONF"
+    elif sed -n '/^\[arrange\]/,/^\[/ p' "$CONF" | grep -qE '^layout *= *"'; then
+        sed -i -E "/^\[arrange\]/,/^\[/ s/^layout *= *\"[a-z]*\"/layout = \"$1\"/" "$CONF"
+    else
+        # [arrange] ohne layout-Zeile: direkt hinter die Kopfzeile setzen
+        sed -i -E "0,/^\[arrange\]/ s//[arrange]\nlayout = \"$1\"/" "$CONF"
+    fi
+    if ! "$SHM" reload >/dev/null 2>&1; then
+        say "Umschalten fehlgeschlagen (shmd laeuft?)"
+        return 1
+    fi
+}
+
+# Zaehlt die schnellen Druecke im Fenster (2 Sekunden) und gibt die Zahl zurueck.
+count_press() {
+    local now last count
+    now="$(date +%s%3N 2>/dev/null || echo 0)"
+    case "$now" in
+        ''|*[!0-9]*) now=0 ;;
+    esac
+    last=0
+    count=0
+    if [ -r "$STATE" ]; then
+        read -r last count <"$STATE" || true
+    fi
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    case "$count" in ''|*[!0-9]*) count=0 ;; esac
+    if [ $((now - last)) -le 2000 ]; then
+        count=$((count + 1))
+    else
+        count=1
+    fi
+    printf '%s %s\n' "$now" "$count" >"$STATE"
+    printf '%s\n' "$count"
+}
+
+rescue_mode() {
+    # `shm rescue` gibt es erst ab 0.4.0 — ohne das Kommando wird wie gewohnt getoggt.
+    if "$SHM" help 2>/dev/null | grep -q "shm rescue"; then
+        if "$SHM" rescue; then
+            say "Rettungsmodus: alle Ausgaenge an, nebeneinander"
+        else
+            say "Rettungsmodus unvollstaendig (shm rescue)"
+        fi
+        return
+    fi
+    say "Rettungsmodus nicht verfuegbar (shm zu alt) — normal umgeschaltet"
+    toggle_mode
+}
+
+toggle_mode() {
+    if [ "$(current)" = internal ]; then
+        set_mode docked && say "alle Ausgaenge"
+    else
+        set_mode internal && say "nur intern"
+    fi
+}
+
+case "${1:-toggle}" in
+    intern) set_mode internal && say "nur intern" ;;
+    alle)   set_mode docked   && say "alle Ausgaenge" ;;
+    rescue) rescue_mode ;;
+    toggle)
+        count="$(count_press)"
+        if [ "$count" -gt 3 ]; then
+            # Der vierte schnelle Druck: Rettungsmodus, der Zaehler beginnt neu.
+            rm -f "$STATE"
+            rescue_mode
+        else
+            toggle_mode
+        fi ;;
+    *) echo "unbekannt: $1" >&2; exit 2 ;;
+esac

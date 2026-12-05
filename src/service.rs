@@ -69,6 +69,7 @@ impl Service {
     /// Fehler werden nicht verschwiegen: kam eine Aenderung nicht an oder sperrt B2 den Plan,
     /// meldet das auch der D-Bus-Aufrufer.
     pub fn reconcile(&self) -> Result<bool, String> {
+        let lid_closed = self.lid_closed();
         let inner = &mut *self.lock();
         let done = engine::reconcile(
             &mut inner.client,
@@ -76,6 +77,7 @@ impl Service {
             &inner.config,
             &self.state_path,
             inner.effective,
+            lid_closed,
         )?;
         if let Some(reason) = &done.plan.blocked {
             return Err(format!("Plan nicht angewendet — {reason}"));
@@ -100,13 +102,19 @@ impl Service {
         if applied {
             after_apply();
         }
-        self.restore_if_all_off(inner)?;
+        self.restore_if_all_off(inner, lid_closed)?;
         Ok(applied)
+    }
+
+    /// Deckelzustand aus logind. Nicht lesbar (kein logind, z. B. im E2E) heisst „offen":
+    /// dann unterdrueckt der Plan nichts.
+    fn lid_closed(&self) -> bool {
+        lid::lid_closed().unwrap_or(false)
     }
 
     /// B3: Hat ein fremder Akteur alle Ausgaenge ausgeschaltet, die der letzte gute Zustand
     /// aktiv hatte, dann diesen Zustand wiederherstellen.
-    fn restore_if_all_off(&self, inner: &mut Inner) -> Result<(), String> {
+    fn restore_if_all_off(&self, inner: &mut Inner, lid_closed: bool) -> Result<(), String> {
         let connected = self.ipc.monitors_all()?;
         // Ohne Aufzeichnung gibt es nichts wiederherzustellen.
         let Ok(state) = StateFile::read(&self.state_path) else {
@@ -119,7 +127,7 @@ impl Service {
             eprintln!("shmd: Restore uebersprungen — der letzte Restore war wirkungslos");
             return Ok(());
         }
-        let Some(changes) = engine::restore_changes(&state, &connected) else {
+        let Some(changes) = engine::restore_changes(&state, &connected, lid_closed) else {
             eprintln!("shmd: alles aus, aber kein verifizierter aktiver Ausgang — kein Restore");
             return Ok(());
         };
@@ -171,25 +179,11 @@ impl Service {
             .any(|m| !m.disabled && !engine::is_internal(&m.name)))
     }
 
-    /// DPMS am internen Panel. Beim Oeffnen wieder an.
-    pub fn panel(&self, on: bool) -> Result<(), String> {
-        // Hyprland 0.57 uebersetzt `hyprctl dispatch X` nach `hl.dispatch(X)`; die
-        // klassische Form `dpms off eDP-1` ist damit ein Lua-Syntaxfehler und wird
-        // still verworfen (2026-12-05 am geschlossenen Deckel passiert).
-        let action = if on { "enable" } else { "disable" };
-        for monitor in self
-            .ipc
-            .monitors()?
-            .iter()
-            .filter(|m| engine::is_internal(&m.name))
-        {
-            let call = format!(
-                "hl.dsp.dpms({{ monitor = \"{}\", action = \"{action}\" }})",
-                monitor.name
-            );
-            self.ipc.dispatch(&call).map_err(|e| format!("DPMS {}: {e}", monitor.name))?;
-        }
-        Ok(())
+    /// L1: Der Deckel schaltet das interne Panel auf wlr-Ebene an/aus; DPMS ist nur noch die
+    /// Rueckfallebene. Die Meldung nennt, was wirklich angekommen ist.
+    pub fn panel(&self, on: bool) -> Result<String, String> {
+        let inner = &mut *self.lock();
+        engine::apply_lid_panel(&mut inner.client, &self.ipc, on)
     }
 
     fn snapshot(&self) -> Result<Vec<dbus::Output>, dbus::Error> {
@@ -200,9 +194,23 @@ impl Service {
         // Die Sollwerte folgen demselben Layout-Versatz wie der Plan — sonst zeigte der
         // Status Abweichungen, die der Plan gar nicht sieht.
         let shift = engine::layout_shift(&inner.config, &heads);
+        // Im Rettungsmodus kommen die Sollwerte aus dem Rettungsziel, nicht aus den Regeln.
+        let rescue = inner
+            .config
+            .arrange
+            .rescue()
+            .then(|| engine::rescue_changes(&heads, &monitors));
         Ok(heads
             .iter()
-            .map(|head| output_of(head, &monitors, &inner.config, shift))
+            .map(|head| {
+                output_of(
+                    head,
+                    &monitors,
+                    &inner.config,
+                    shift,
+                    rescue.as_ref().and_then(|r| r.get(&head.name)),
+                )
+            })
             .collect())
     }
 
@@ -383,11 +391,15 @@ fn output_of(
     monitors: &[MonitorInfo],
     config: &Config,
     shift: (i32, i32),
+    rescue: Option<&HeadChange>,
 ) -> dbus::Output {
     let current = current_of(head, monitors);
-    let desired = match config.rule_for(&head.head_id()) {
-        Some(rule) => desired_of(rule, &current, head, shift),
-        None => current.clone(),
+    let desired = match rescue {
+        Some(change) => desired_of_change(change, &current, head),
+        None => match config.rule_for(&head.head_id()) {
+            Some(rule) => desired_of(rule, &current, head, shift),
+            None => current.clone(),
+        },
     };
     dbus::Output {
         name: head.name.clone(),
@@ -398,6 +410,34 @@ fn output_of(
         desired,
         current,
     }
+}
+
+/// Sollwerte aus einer Aenderung — fuer den Rettungsmodus, der keine Regeln anwendet.
+fn desired_of_change(
+    change: &HeadChange,
+    current: &dbus::OutputState,
+    head: &HeadView,
+) -> dbus::OutputState {
+    let mut state = current.clone();
+    if let Some(enabled) = change.enabled {
+        state.enabled = enabled;
+    }
+    if change.mode.is_some() {
+        state.mode = mode_string(head, "preferred");
+    }
+    if let Some((x, y)) = change.position {
+        state.position = format!("{x}x{y}");
+    }
+    if let Some(scale) = change.scale {
+        state.scale = scale;
+    }
+    if let Some(transform) = change.transform {
+        state.transform = engine::transform_name(transform);
+    }
+    if let Some(vrr) = change.vrr {
+        state.vrr = vrr;
+    }
+    state
 }
 
 /// Istwerte aus Hyprlands IPC; das Protokoll ist nur der Rueckfall.
