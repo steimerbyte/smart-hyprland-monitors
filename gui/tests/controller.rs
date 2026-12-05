@@ -7,6 +7,7 @@ use std::sync::Arc;
 use shm_dbus as dbus;
 use shm_gui::core::Controller;
 use shm_gui::dbus::Client;
+use shm_gui::worker::{self, Cmd, Event};
 
 struct Session {
     daemon: Child,
@@ -40,6 +41,7 @@ fn session() -> Session {
 
 struct Mock {
     outputs: std::sync::Mutex<Vec<dbus::Output>>,
+    delay: std::time::Duration,
 }
 
 fn state(mode: &str, refresh: f64, position: &str) -> dbus::OutputState {
@@ -85,6 +87,7 @@ impl dbus::Backend for Mock {
     }
 
     fn apply(&self) -> Result<(), dbus::Error> {
+        std::thread::sleep(self.delay);
         let mut outputs = self.outputs.lock().unwrap();
         for output in outputs.iter_mut() {
             output.current = output.desired.clone();
@@ -115,6 +118,7 @@ impl dbus::Backend for Mock {
 fn controller_drives_list_set_and_apply() {
     let bus = session();
     let mock = Arc::new(Mock {
+        delay: std::time::Duration::ZERO,
         outputs: std::sync::Mutex::new(vec![dbus::Output {
             name: "DP-5".to_string(),
             description: "LG Electronics 22EA63 0x1".to_string(),
@@ -148,4 +152,85 @@ fn controller_drives_list_set_and_apply() {
     let status = controller.status.clone().expect("Status");
     assert_eq!(status.manager, "mock");
     assert_eq!(status.lid_policy, "suspend");
+}
+
+#[test]
+fn worker_runs_off_the_calling_thread_and_refreshes_after_apply() {
+    let bus = session();
+    let mock = Arc::new(Mock {
+        delay: std::time::Duration::ZERO,
+        outputs: std::sync::Mutex::new(vec![dbus::Output {
+            name: "DP-5".to_string(),
+            description: "LG Electronics 22EA63 0x1".to_string(),
+            make: "LG Electronics".to_string(),
+            model: "22EA63".to_string(),
+            serial: "0x1".to_string(),
+            desired: state("1920x1080", 60.0, "0x0"),
+            current: state("640x480", 59.94, "0x0"),
+        }]),
+    });
+    let _server = dbus::serve_on(mock, &bus.address).expect("Server auf dem privaten Bus");
+
+    let (tx, events) = worker::spawn(Client::at(&bus.address).expect("Client verbindet"));
+
+    tx.send_blocking(Cmd::Refresh).expect("Befehl");
+    match events.recv_blocking().expect("Ereignis") {
+        Event::State { outputs, status } => {
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs[0].mismatches(), vec!["mode", "refresh"]);
+            assert!(status.is_some(), "Status kommt mit dem Zustand");
+        }
+        _ => panic!("auf Refresh folgt State"),
+    }
+
+    tx.send_blocking(Cmd::Apply).expect("Befehl");
+    assert!(matches!(events.recv_blocking().unwrap(), Event::Busy(true)));
+    match events.recv_blocking().unwrap() {
+        Event::State { outputs, .. } => {
+            assert!(
+                outputs[0].mismatches().is_empty(),
+                "der Worker liest nach Apply selbst nach"
+            );
+        }
+        _ => panic!("auf Apply folgt State ohne separates Refresh"),
+    }
+    assert!(matches!(
+        events.recv_blocking().unwrap(),
+        Event::Message(ref m) if m == "Regeln angewendet"
+    ));
+    assert!(matches!(events.recv_blocking().unwrap(), Event::Busy(false)));
+}
+
+/// Der Worker meldet `Busy` bevor der blockierende Aufruf beginnt: die GUI bekommt sofort
+/// Rückmeldung und arbeitet weiter, während shmd antwortet.
+#[test]
+fn worker_meldet_busy_bevor_apply_laeuft() {
+    let bus = session();
+    let mock = Arc::new(Mock {
+        delay: std::time::Duration::from_millis(400),
+        outputs: std::sync::Mutex::new(vec![dbus::Output {
+            name: "DP-5".to_string(),
+            description: "Mock".to_string(),
+            make: "Mock".to_string(),
+            model: "Mock".to_string(),
+            serial: "0".to_string(),
+            desired: state("1920x1080", 60.0, "0x0"),
+            current: state("1920x1080", 60.0, "0x0"),
+        }]),
+    });
+    let _server = dbus::serve_on(mock, &bus.address).expect("Server auf dem privaten Bus");
+    let (tx, events) = worker::spawn(Client::at(&bus.address).expect("Client verbindet"));
+
+    tx.send_blocking(Cmd::Apply).expect("Befehl");
+    let start = std::time::Instant::now();
+    assert!(matches!(events.recv_blocking().unwrap(), Event::Busy(true)));
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(200),
+        "Busy muss kommen, bevor Apply fertig ist (kam nach {:?})",
+        start.elapsed()
+    );
+    // Der Rest kommt nach der Verzögerung nach.
+    assert!(matches!(events.recv_blocking().unwrap(), Event::State { .. }));
+    assert!(matches!(events.recv_blocking().unwrap(), Event::Message(_)));
+    assert!(matches!(events.recv_blocking().unwrap(), Event::Busy(false)));
 }

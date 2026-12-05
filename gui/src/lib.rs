@@ -6,3 +6,4 @@ pub mod core;
 pub mod dbus;
 pub mod layout;
 pub mod model;
+pub mod worker;
