@@ -104,6 +104,19 @@ impl Ipc {
         self.json("j/monitors")
     }
 
+    /// Alle **verbundenen** Ausgaenge, auch die ausgeschalteten.
+    ///
+    /// `j/monitors` liefert nur die aktiven; fuer „alles aus" (B3) braucht man die
+    /// verbundenen Ausgaenge samt `disabled`. `dpmsStatus` ist kein `disabled`.
+    pub fn monitors_all(&self) -> Result<Vec<MonitorInfo>, String> {
+        self.json("j/monitors all")
+    }
+
+    /// `hyprctl version` — die erste Zeile nennt die Hyprland-Version.
+    pub fn version(&self) -> Result<String, String> {
+        self.request("version")
+    }
+
     pub fn clients(&self) -> Result<Vec<ClientInfo>, String> {
         self.json("j/clients")
     }

@@ -57,16 +57,22 @@ impl dbus::Backend for Mock {
         Ok(())
     }
 
-    fn apply(&self) -> Result<(), dbus::Error> {
+    fn apply(&self) -> Result<bool, dbus::Error> {
         let mut outputs = self.outputs.lock().unwrap();
         for output in outputs.iter_mut() {
             output.current = output.desired.clone();
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn reload(&self) -> Result<(), dbus::Error> {
-        Ok(())
+    fn undo(&self) -> Result<Vec<String>, dbus::Error> {
+        Err(dbus::Error::NoUndo(
+            "kein Schnappschuss vorhanden".to_string(),
+        ))
+    }
+
+    fn reload(&self) -> Result<bool, dbus::Error> {
+        Ok(false)
     }
 
     fn set_lid_policy(

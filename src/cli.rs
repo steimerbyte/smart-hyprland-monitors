@@ -1,4 +1,5 @@
-//! Kommandozeile: `shm status | apply | set | daemon`; `shmd` startet den Daemon.
+//! Kommandozeile: `shm status | apply | set | undo | explain | doctor | daemon`; `shmd`
+//! startet den Daemon.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,16 +19,20 @@ pub struct Args {
     pub dry_run: bool,
     pub no_selfcheck: bool,
     pub verbose: bool,
+    pub json: bool,
     pub rest: Vec<String>,
 }
 
 const HELP: &str = "\
 shm — Smart Hyprland Monitors
 
-  shm status                     Ausgaenge, Regeln, geplante Aenderungen, Zustandsdatei
+  shm status [--json]            Ausgaenge, Regeln, geplante Aenderungen, Zustandsdatei
   shm apply                      Regeln jetzt anwenden und verifizieren
   shm reload                     Config neu laden (ueber shmd, sonst wie `apply`)
   shm set <ausgang> feld=wert…   einmalig setzen, ohne die Config zu aendern
+  shm undo                       letzte angewendete Aenderung zuruecknehmen
+  shm explain <ausgang>          warum ein Ausgang so behandelt wird
+  shm doctor [--json]            Sammelpruefung: Daemon, Manager, Config, Inhibitor, Pfade
   shm daemon                     Daemon (Ereignisse beobachten, Regeln anwenden)
   shmd                           dasselbe wie `shm daemon`
 
@@ -40,6 +45,7 @@ Gemeinsame Schalter:
   --bind-version N     wlr-output-management mit einer kleineren Version binden
   --no-selfcheck       Erst-Manager-Pruefung ueberspringen
   --dry-run            nur zeigen, was `apply` tun wuerde
+  --json               maschinenlesbare Ausgabe (status, doctor)
   --verbose            Protokoll-Ereignisse nach stderr
 ";
 
@@ -67,6 +73,7 @@ pub fn parse(argv: Vec<String>, default_cmd: Option<&str>) -> Result<Args, Strin
             "--dry-run" => args.dry_run = true,
             "--no-selfcheck" => args.no_selfcheck = true,
             "--verbose" => args.verbose = true,
+            "--json" => args.json = true,
             "-h" | "--help" | "help" => args.cmd = "help".to_string(),
             other if other.starts_with("--") => {
                 return Err(format!("unbekannter Schalter {other} — siehe `shm help`"));
@@ -88,6 +95,9 @@ pub fn run(default_cmd: Option<&str>) -> Result<i32, String> {
         "apply" => apply(&args),
         "reload" => reload(&args),
         "set" => set(&args),
+        "undo" => undo(&args),
+        "explain" => explain(&args),
+        "doctor" => doctor(&args),
         "daemon" | "run" => daemon(&args),
         "help" => {
             print!("{HELP}");
@@ -229,37 +239,15 @@ fn status_via_daemon(client: &shm_dbus::Client) -> Result<i32, String> {
         "ausgang", "modus", "refresh", "position", "scale", "transform"
     );
     for output in &outputs {
-        let (desired, current) = (&output.desired, &output.current);
-        let mut diff = Vec::new();
-        if desired.enabled != current.enabled {
-            diff.push("enabled");
-        }
-        if desired.mode != current.mode {
-            diff.push("mode");
-        }
-        if (desired.refresh - current.refresh).abs() > 0.01 {
-            diff.push("refresh");
-        }
-        if desired.position != current.position {
-            diff.push("position");
-        }
-        if (desired.scale - current.scale).abs() > 0.001 {
-            diff.push("scale");
-        }
-        if desired.transform != current.transform {
-            diff.push("transform");
-        }
-        if desired.vrr != current.vrr {
-            diff.push("vrr");
-        }
+        let diff = daemon_diff(output);
         println!(
             "{:<10} {:<11} {:>7.3} {:<11} {:>5.2} {:<12} {}",
             output.name,
-            current.mode,
-            current.refresh,
-            current.position,
-            current.scale,
-            current.transform,
+            output.current.mode,
+            output.current.refresh,
+            output.current.position,
+            output.current.scale,
+            output.current.transform,
             if diff.is_empty() {
                 "–".to_string()
             } else {
@@ -270,8 +258,183 @@ fn status_via_daemon(client: &shm_dbus::Client) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Felder, in denen Soll und Ist auseinanderlaufen — wie in der Textausgabe.
+fn daemon_diff(output: &shm_dbus::Output) -> Vec<String> {
+    let (desired, current) = (&output.desired, &output.current);
+    let mut diff = Vec::new();
+    if desired.enabled != current.enabled {
+        diff.push("enabled".to_string());
+    }
+    if desired.mode != current.mode {
+        diff.push("mode".to_string());
+    }
+    if (desired.refresh - current.refresh).abs() > 0.01 {
+        diff.push("refresh".to_string());
+    }
+    if desired.position != current.position {
+        diff.push("position".to_string());
+    }
+    if (desired.scale - current.scale).abs() > 0.001 {
+        diff.push("scale".to_string());
+    }
+    if desired.transform != current.transform {
+        diff.push("transform".to_string());
+    }
+    if desired.vrr != current.vrr {
+        diff.push("vrr".to_string());
+    }
+    diff
+}
+
+fn state_json(path: &std::path::Path, state: Option<&StateFile>) -> serde_json::Value {
+    serde_json::json!({
+        "path": path.display().to_string(),
+        "present": state.is_some(),
+        "effective": state.and_then(|s| s.effective),
+        "unix_seconds": state.map(|s| s.unix_seconds),
+        "undo_available": state.map(|s| s.undo.is_some()).unwrap_or(false),
+    })
+}
+
+/// A2: `shm status --json` — dieselben Werte wie die Textausgabe, Schluessel englisch.
+fn daemon_status_json(
+    status: &shm_dbus::Status,
+    outputs: &[shm_dbus::Output],
+    config: Option<&Config>,
+    state: Option<&StateFile>,
+    path: &std::path::Path,
+    suspects: &[String],
+) -> serde_json::Value {
+    let outputs: Vec<serde_json::Value> = outputs
+        .iter()
+        .map(|output| {
+            let rule = config.and_then(|c| {
+                c.rule_for(&crate::config::HeadId {
+                    name: output.name.clone(),
+                    make: output.make.clone(),
+                    model: output.model.clone(),
+                    serial: output.serial.clone(),
+                })
+                .map(|r| r.identity())
+            });
+            serde_json::json!({
+                "name": output.name,
+                "identity": {
+                    "make": output.make,
+                    "model": output.model,
+                    "serial": output.serial,
+                },
+                "rule": rule,
+                "current": {
+                    "enabled": output.current.enabled,
+                    "mode": output.current.mode,
+                    "refresh": output.current.refresh,
+                    "position": output.current.position,
+                    "scale": output.current.scale,
+                    "transform": output.current.transform,
+                    "vrr": output.current.vrr,
+                },
+                "desired": {
+                    "enabled": output.desired.enabled,
+                    "mode": output.desired.mode,
+                    "refresh": output.desired.refresh,
+                    "position": output.desired.position,
+                    "scale": output.desired.scale,
+                    "transform": output.desired.transform,
+                    "vrr": output.desired.vrr,
+                },
+                "planned": daemon_diff(output),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "source": "daemon",
+        "manager": status.manager,
+        "version": status.version,
+        "first_manager": !status.other_manager,
+        "lid_policy": status.lid_policy,
+        "lid_only_without_external": status.lid_only_without_external,
+        "outputs": outputs,
+        "state": state_json(path, state),
+        "suspected_managers": suspects,
+    })
+}
+
+/// A2: `shm status --json` ohne Daemon — die Werte der direkten Textausgabe.
+fn direct_status_json(
+    protocol: (u32, u32),
+    heads: &[crate::wlr::HeadView],
+    monitors: &[crate::hypr::MonitorInfo],
+    plan: &engine::Plan,
+    state: Option<&StateFile>,
+    path: &std::path::Path,
+    suspects: &[String],
+) -> serde_json::Value {
+    let outputs: Vec<serde_json::Value> = heads
+        .iter()
+        .map(|head| {
+            let current = monitors.iter().find(|m| m.name == head.name);
+            let entry = plan.entries.iter().find(|e| e.head == head.name);
+            serde_json::json!({
+                "name": head.name,
+                "identity": {
+                    "make": head.make,
+                    "model": head.model,
+                    "serial": head.serial,
+                },
+                "rule": entry.and_then(|e| e.rule.clone()),
+                "current": {
+                    "enabled": current.map(|m| !m.disabled).unwrap_or(false),
+                    "mode": current.map(|m| format!("{}x{}", m.width, m.height)),
+                    "refresh": current.map(|m| m.refresh_rate),
+                    "position": current.map(|m| format!("{},{}", m.x, m.y)),
+                    "scale": current.map(|m| m.scale),
+                    "transform": current
+                        .map(|m| engine::transform_name(m.transform)),
+                    "vrr": current.map(|m| m.vrr),
+                },
+                "planned": entry.map(|e| e.unmet.clone()).unwrap_or_default(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "source": "direct",
+        "protocol": {"offered": protocol.0, "bound": protocol.1},
+        "first_manager": state.and_then(|s| s.effective),
+        "outputs": outputs,
+        "blocked": plan.blocked,
+        "state": state_json(path, state),
+        "suspected_managers": suspects,
+    })
+}
+
+fn print_json(value: &serde_json::Value) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).map_err(|e| format!("JSON: {e}"))?
+    );
+    Ok(())
+}
+
 fn status(args: &Args) -> Result<i32, String> {
+    let path = state_path(args);
+    let state = StateFile::read(&path).ok();
+    let suspects = engine::suspected_managers();
     if let Some(client) = daemon_client() {
+        if args.json {
+            let status = client.status().map_err(|e| format!("shmd: {e}"))?;
+            let outputs = client.list_outputs().map_err(|e| format!("shmd: {e}"))?;
+            let config = load_config(args).ok();
+            print_json(&daemon_status_json(
+                &status,
+                &outputs,
+                config.as_ref(),
+                state.as_ref(),
+                &path,
+                &suspects,
+            ))?;
+            return Ok(0);
+        }
         return status_via_daemon(&client);
     }
     let config = load_config(args)?;
@@ -281,11 +444,24 @@ fn status(args: &Args) -> Result<i32, String> {
     let heads = client.heads();
     let monitors = ipc.monitors()?;
     let plan = engine::plan(&config, &heads, &monitors);
+    let protocol = (client.offered_version(), client.bound_version());
+
+    if args.json {
+        print_json(&direct_status_json(
+            protocol,
+            &heads,
+            &monitors,
+            &plan,
+            state.as_ref(),
+            &path,
+            &suspects,
+        ))?;
+        return Ok(0);
+    }
 
     println!(
         "Protokoll: zwlr_output_manager_v1 angeboten={} gebunden={}",
-        client.offered_version(),
-        client.bound_version()
+        protocol.0, protocol.1
     );
     println!("Ausgaenge (Ist aus Hyprland-IPC):");
     for head in &heads {
@@ -319,7 +495,9 @@ fn status(args: &Args) -> Result<i32, String> {
         }
     }
     println!("Geplant:");
-    if plan.needs_apply() {
+    if let Some(reason) = &plan.blocked {
+        println!("  nichts angewendet — {reason}");
+    } else if plan.needs_apply() {
         for entry in plan.entries.iter().filter(|e| !e.unmet.is_empty()) {
             println!("  {}: {}", entry.head, entry.unmet.join("; "));
         }
@@ -327,17 +505,15 @@ fn status(args: &Args) -> Result<i32, String> {
         println!("  nichts zu tun — alle Regeln stimmen mit dem Ist-Zustand ueberein");
     }
 
-    let path = state_path(args);
-    match StateFile::read(&path) {
-        Ok(state) => println!(
+    match &state {
+        Some(state) => println!(
             "Zustand: {} (effective={:?}, geschrieben {})",
             path.display(),
             state.effective,
             state.unix_seconds
         ),
-        Err(_) => println!("Zustand: {} — noch nicht geschrieben", path.display()),
+        None => println!("Zustand: {} — noch nicht geschrieben", path.display()),
     }
-    let suspects = engine::suspected_managers();
     if !suspects.is_empty() {
         println!("Hinweis: laufende Prozesse mit wlr-output-management: {}", suspects.join(", "));
     }
@@ -348,9 +524,18 @@ fn apply(args: &Args) -> Result<i32, String> {
     if !args.dry_run
         && let Some(client) = daemon_client()
     {
-        client.apply().map_err(|e| format!("shmd: {e}"))?;
-        println!("Regeln angewendet (ueber shmd)");
-        return Ok(0);
+        // C: das Ergebnis des Daemons durchreichen — nichts wird als Erfolg gemeldet,
+        // was der Daemon nicht bestaetigt hat.
+        return match client.apply() {
+            Ok(applied) => {
+                print_daemon_apply(applied);
+                Ok(0)
+            }
+            Err(e) => {
+                eprintln!("shm: shmd hat nicht angewendet: {e}");
+                Ok(1)
+            }
+        };
     }
     let config = load_config(args)?;
     let ipc = Ipc::new()?;
@@ -374,12 +559,33 @@ fn apply(args: &Args) -> Result<i32, String> {
                 }
             );
         }
+        if let Some(reason) = &plan.blocked {
+            eprintln!("shm: Plan nicht angewendet — {reason}");
+            return Ok(1);
+        }
         return Ok(0);
     }
 
-    let reconcile = engine::reconcile(&mut client, &ipc, &config, &state_path(args), effective)?;
+    let reconcile = match engine::reconcile(
+        &mut client,
+        &ipc,
+        &config,
+        &state_path(args),
+        effective,
+    ) {
+        Ok(reconcile) => reconcile,
+        Err(e) => {
+            // Eine Aenderung kam nicht an — das ist kein Aufruffehler.
+            eprintln!("shm: {e}");
+            return Ok(1);
+        }
+    };
     println!("Regeln gegen Ist-Zustand:");
     print_plan(&reconcile);
+    if let Some(reason) = &reconcile.plan.blocked {
+        eprintln!("shm: Plan nicht angewendet — {reason}");
+        return Ok(1);
+    }
     match &reconcile.outcome {
         None => {
             println!("Nichts angewendet.");
@@ -395,11 +601,27 @@ fn apply(args: &Args) -> Result<i32, String> {
     }
 }
 
+/// C: nicht „angewendet" melden, wenn der Daemon nichts anzuwenden hatte.
+fn print_daemon_apply(applied: bool) {
+    if applied {
+        println!("Regeln angewendet (ueber shmd)");
+    } else {
+        println!("Nichts angewendet — die Regeln stimmen mit dem Ist-Zustand ueberein (ueber shmd)");
+    }
+}
+
 fn reload(args: &Args) -> Result<i32, String> {
     if let Some(client) = daemon_client() {
-        client.reload().map_err(|e| format!("shmd: {e}"))?;
-        println!("Config neu geladen und angewendet (ueber shmd)");
-        return Ok(0);
+        return match client.reload() {
+            Ok(applied) => {
+                print_daemon_apply(applied);
+                Ok(0)
+            }
+            Err(e) => {
+                eprintln!("shm: shmd hat nicht angewendet: {e}");
+                Ok(1)
+            }
+        };
     }
     load_config(args)?;
     apply(args)
@@ -470,11 +692,21 @@ fn set(args: &Args) -> Result<i32, String> {
         return Err("kein Feld gesetzt".to_string());
     }
     if let Some(client) = daemon_client() {
-        client
-            .set_output(&name, &patch_from_rule(&rule))
-            .map_err(|e| format!("shmd: {e}"))?;
-        println!("Setze einmalig (Config bleibt unveraendert): {name}");
-        return Ok(0);
+        // C: auch hier das Ergebnis des Daemons durchreichen.
+        return match client.set_output(&name, &patch_from_rule(&rule)) {
+            Ok(()) => {
+                println!("Setze einmalig (Config bleibt unveraendert): {name}");
+                Ok(0)
+            }
+            Err(shm_dbus::Error::NoSuchOutput(detail)) => {
+                eprintln!("shm: {detail}");
+                Ok(2)
+            }
+            Err(e) => {
+                eprintln!("shm: shmd hat nicht gesetzt: {e}");
+                Ok(1)
+            }
+        };
     }
 
     let ipc = Ipc::new()?;
@@ -491,16 +723,31 @@ fn set(args: &Args) -> Result<i32, String> {
     let change = engine::change_from_rule(&rule)?;
     let mut changes = HashMap::new();
     changes.insert(name.clone(), change);
-    println!("Setze einmalig (Config bleibt unveraendert): {name}");
-    let outcome = engine::apply_changes(&mut client, &ipc, &changes)?;
 
     let config = Config::load(&config_path(args)).unwrap_or_else(|e| {
         eprintln!("shm: Config nicht geladen ({e}) — Zustand ohne Regelbezug");
         Config::default()
     });
+    let path = state_path(args);
     let monitors = ipc.monitors()?;
-    let state = engine::build_state(&client.heads(), &monitors, &config, None);
-    state.write(&state_path(args))?;
+    let previous = StateFile::read(&path).ok();
+    let snapshot =
+        engine::snapshot_before(&heads, &monitors, &config, None, &changes, &path)?;
+    println!("Setze einmalig (Config bleibt unveraendert): {name}");
+    let outcome = engine::apply_changes(&mut client, &ipc, &changes)?;
+
+    let monitors = ipc.monitors()?;
+    let wants_off = rule.enabled == Some(false);
+    let mut state = engine::build_state(
+        &client.heads(),
+        &monitors,
+        &config,
+        None,
+        engine::good_by(Some(&outcome), &|target: &str| wants_off && target == name),
+    );
+    engine::keep_good(previous.as_ref(), &mut state);
+    state.undo = Some(snapshot);
+    state.write(&path)?;
 
     match print_outcome(&outcome) {
         Ok(()) => Ok(0),
@@ -509,6 +756,465 @@ fn set(args: &Args) -> Result<i32, String> {
             Ok(1)
         }
     }
+}
+
+/// A3: die letzte angewendete Aenderung zuruecknehmen.
+fn undo(args: &Args) -> Result<i32, String> {
+    let path = state_path(args);
+    // Ohne Schnappschuss ist das ein Aufruffehler — klar melden, bevor etwas angefasst wird.
+    match StateFile::read(&path) {
+        Ok(state) if state.undo.is_some() => {}
+        Ok(_) => {
+            eprintln!(
+                "shm: kein Schnappschuss in {} — es wurde nichts angewendet, was sich \
+                 zuruecknehmen laesst",
+                path.display()
+            );
+            return Ok(2);
+        }
+        Err(e) => {
+            eprintln!("shm: {e}");
+            return Ok(2);
+        }
+    }
+
+    if let Some(client) = daemon_client() {
+        return match client.undo() {
+            Ok(restored) => {
+                print_restored(&restored);
+                Ok(0)
+            }
+            Err(shm_dbus::Error::NoUndo(detail)) => {
+                eprintln!("shm: {detail}");
+                Ok(2)
+            }
+            Err(e) => {
+                eprintln!("shm: Zuruecknehmen nicht angekommen: {e}");
+                Ok(1)
+            }
+        };
+    }
+
+    let config = load_config(args)?;
+    let ipc = Ipc::new()?;
+    let mut client = connect(args)?;
+    match engine::undo(&mut client, &ipc, &config, &path, None) {
+        Ok(Some(report)) => {
+            if report.restored.is_empty() {
+                eprintln!(
+                    "shm: kein Ausgang des Schnappschusses ist angeschlossen — nichts \
+                     zurueckgenommen (Schnappschuss verbraucht)"
+                );
+                return Ok(2);
+            }
+            print_restored(&report.restored);
+            if report.unmet.is_empty() {
+                println!("Verifikation: alle Aenderungen sind angekommen");
+                return Ok(0);
+            }
+            println!("Verifikation: NICHT angekommen");
+            for (head, items) in &report.unmet {
+                println!("  {head}: {}", items.join("; "));
+            }
+            Ok(1)
+        }
+        Ok(None) => {
+            eprintln!("shm: kein Schnappschuss vorhanden — es wurde nichts angewendet");
+            Ok(2)
+        }
+        Err(e) => {
+            eprintln!("shm: {e}");
+            Ok(1)
+        }
+    }
+}
+
+fn print_restored(restored: &[String]) {
+    println!("Zurueckgenommen:");
+    for line in restored {
+        println!("  {line}");
+    }
+}
+
+/// A4: warum ein Ausgang so behandelt wird.
+fn explain(args: &Args) -> Result<i32, String> {
+    let Some(name) = args.rest.first() else {
+        return Err("explain braucht <ausgang>".to_string());
+    };
+    let config = load_config(args)?;
+    let ipc = Ipc::new()?;
+    let mut client = connect(args)?;
+    client.refresh()?;
+    let heads = client.heads();
+    let Some(head) = heads.iter().find(|h| h.name == *name) else {
+        let known: Vec<&str> = heads.iter().map(|h| h.name.as_str()).collect();
+        return Err(format!(
+            "Ausgang {name:?} nicht gefunden — vorhanden: {}",
+            known.join(", ")
+        ));
+    };
+    let external_active = ipc
+        .monitors()?
+        .iter()
+        .any(|m| !m.disabled && !engine::is_internal(&m.name));
+    let explanation = engine::explain(&config, head, external_active);
+
+    println!(
+        "Ausgang {} — intern: {}",
+        explanation.head,
+        if explanation.internal { "ja" } else { "nein" }
+    );
+    match &explanation.rule {
+        Some((number, identity)) => {
+            println!("Regel {number} gewinnt ({identity}) — die erste passende Regel gewinnt");
+            println!("Verglichene Identitaetsfelder:");
+            for field in &explanation.compared {
+                println!(
+                    "  {}: Regel '{}' == Ausgang '{}'",
+                    field.field, field.rule, field.head
+                );
+            }
+        }
+        None => {
+            println!("Regel: keine");
+            if explanation.rejected.is_empty() {
+                println!("  Die Config enthaelt keine Regel.");
+            } else {
+                println!("Gepruefte Regeln:");
+                for rejected in &explanation.rejected {
+                    let detail: Vec<String> = rejected
+                        .mismatches
+                        .iter()
+                        .map(|f| {
+                            format!("{}: Ausgang '{}' != Regel '{}'", f.field, f.head, f.rule)
+                        })
+                        .collect();
+                    println!(
+                        "  Regel {} ({}): {}",
+                        rejected.number,
+                        rejected.identity,
+                        detail.join("; ")
+                    );
+                }
+            }
+        }
+    }
+    println!("{}", explanation.lid);
+    Ok(0)
+}
+
+/// `versions.toml` aus dem Repo — die Version, gegen die zuletzt geprueft wurde.
+const VERSIONS_TOML: &str = include_str!("../versions.toml");
+
+/// Die Hyprland-Version, gegen die `versions.toml` zuletzt geprueft hat.
+fn expected_hyprland() -> Option<String> {
+    let value: toml::Value = toml::from_str(VERSIONS_TOML).ok()?;
+    Some(
+        value
+            .get("hyprland")?
+            .get("upstream_tag")?
+            .as_str()?
+            .trim_start_matches('v')
+            .to_string(),
+    )
+}
+
+/// Die Version aus der ersten Zeile von `hyprctl version`.
+fn hyprland_version(text: &str) -> Option<String> {
+    text.lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)
+        .map(|v| v.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Ok,
+    Warn,
+    Fail,
+}
+
+impl Level {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Level::Ok => "ok",
+            Level::Warn => "warn",
+            Level::Fail => "fail",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub id: &'static str,
+    pub level: Level,
+    pub reason: String,
+}
+
+fn worst(levels: &[Level]) -> Level {
+    if levels.contains(&Level::Fail) {
+        Level::Fail
+    } else if levels.contains(&Level::Warn) {
+        Level::Warn
+    } else {
+        Level::Ok
+    }
+}
+
+fn check_daemon(daemon: Option<&shm_dbus::Status>, suspects: &[String]) -> Check {
+    let running = suspects.iter().any(|s| s.starts_with("shmd "));
+    match daemon {
+        None => Check {
+            id: "daemon",
+            level: Level::Fail,
+            reason: format!(
+                "shmd antwortet nicht auf org.hyprland.SmartMonitors1{}",
+                if running {
+                    " — ein shmd-Prozess laeuft, ist aber nicht erreichbar"
+                } else {
+                    ""
+                }
+            ),
+        },
+        Some(status) if status.other_manager => Check {
+            id: "daemon",
+            level: Level::Fail,
+            reason: format!(
+                "shmd {} laeuft, aber ein anderer Client haelt die Eintraege — Anwenden \
+                 bleibt wirkungslos",
+                status.version
+            ),
+        },
+        Some(status) => Check {
+            id: "daemon",
+            level: Level::Ok,
+            reason: format!(
+                "shmd {} laeuft und ist einziger Ausgangs-Client",
+                status.version
+            ),
+        },
+    }
+}
+
+fn check_foreign_managers(suspects: &[String]) -> Check {
+    let foreign: Vec<&String> = suspects.iter().filter(|s| !s.starts_with("shmd ")).collect();
+    if foreign.is_empty() {
+        Check {
+            id: "foreign-managers",
+            level: Level::Ok,
+            reason: "kein kanshi, wlr-randr oder wayland-displays laeuft".to_string(),
+        }
+    } else {
+        Check {
+            id: "foreign-managers",
+            level: Level::Fail,
+            reason: format!(
+                "andere wlr-output-management-Clients laufen: {}",
+                foreign
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+fn check_config(config: &Result<Config, String>) -> Check {
+    match config {
+        Ok(config) => Check {
+            id: "config",
+            level: Level::Ok,
+            reason: format!(
+                "{} Regeln, jede mit mindestens einer Identitaet",
+                config.output.len()
+            ),
+        },
+        Err(e) => Check {
+            id: "config",
+            level: Level::Fail,
+            reason: e.clone(),
+        },
+    }
+}
+
+fn check_inhibitor(inhibitors: &Result<Vec<lid::Inhibitor>, String>) -> Check {
+    match inhibitors {
+        Ok(list) if lid::lid_inhibitor_held(list) => Check {
+            id: "lid-inhibitor",
+            level: Level::Ok,
+            reason: "handle-lid-switch ist blockiert — logind behandelt den Deckel nicht selbst"
+                .to_string(),
+        },
+        Ok(_) => Check {
+            id: "lid-inhibitor",
+            level: Level::Warn,
+            reason: "kein blockierender handle-lid-switch-Inhibitor — logind behandelt den \
+                     Deckel selbst"
+                .to_string(),
+        },
+        Err(e) => Check {
+            id: "lid-inhibitor",
+            level: Level::Warn,
+            reason: format!("logind nicht erreichbar: {e}"),
+        },
+    }
+}
+
+fn check_runtime(
+    runtime_dir: Option<&std::path::Path>,
+    ipc: &Result<(), String>,
+    state: &Result<Option<StateFile>, String>,
+) -> Check {
+    let mut levels = Vec::new();
+    let mut parts = Vec::new();
+    match runtime_dir {
+        Some(dir) if dir.is_dir() => {
+            levels.push(Level::Ok);
+            parts.push(format!("XDG_RUNTIME_DIR {}", dir.display()));
+        }
+        Some(dir) => {
+            levels.push(Level::Fail);
+            parts.push(format!("XDG_RUNTIME_DIR {} existiert nicht", dir.display()));
+        }
+        None => {
+            levels.push(Level::Fail);
+            parts.push("XDG_RUNTIME_DIR ist nicht gesetzt".to_string());
+        }
+    }
+    match ipc {
+        Ok(()) => {
+            levels.push(Level::Ok);
+            parts.push("Hyprland-IPC-Socket erreichbar".to_string());
+        }
+        Err(e) => {
+            levels.push(Level::Fail);
+            parts.push(format!("Hyprland-IPC-Socket nicht erreichbar: {e}"));
+        }
+    }
+    match state {
+        Ok(Some(_)) => {
+            levels.push(Level::Ok);
+            parts.push("Zustandsdatei lesbar".to_string());
+        }
+        Ok(None) => {
+            levels.push(Level::Warn);
+            parts.push("Zustandsdatei noch nicht geschrieben".to_string());
+        }
+        Err(e) => {
+            levels.push(Level::Fail);
+            parts.push(format!("Zustandsdatei unlesbar: {e}"));
+        }
+    }
+    Check {
+        id: "runtime",
+        level: worst(&levels),
+        reason: parts.join("; "),
+    }
+}
+
+fn check_hyprland(raw: &Result<String, String>, expected: Option<&str>) -> Check {
+    let running = match raw {
+        Err(e) => {
+            return Check {
+                id: "hyprland",
+                level: Level::Fail,
+                reason: format!("Version nicht lesbar: {e}"),
+            };
+        }
+        Ok(text) => match hyprland_version(text) {
+            Some(version) => version,
+            None => {
+                return Check {
+                    id: "hyprland",
+                    level: Level::Warn,
+                    reason: format!(
+                        "Version nicht erkennbar: {:?}",
+                        text.lines().next().unwrap_or_default()
+                    ),
+                };
+            }
+        },
+    };
+    match expected {
+        None => Check {
+            id: "hyprland",
+            level: Level::Warn,
+            reason: format!("laeuft {running} — versions.toml nennt keine Hyprland-Version"),
+        },
+        Some(expected) if expected == running => Check {
+            id: "hyprland",
+            level: Level::Ok,
+            reason: format!("laeuft {running} — geprueft gegen {expected}"),
+        },
+        Some(expected) => Check {
+            id: "hyprland",
+            level: Level::Warn,
+            reason: format!(
+                "laeuft {running}, versions.toml wurde gegen {expected} geprueft — Vertrag \
+                 nachpruefen"
+            ),
+        },
+    }
+}
+
+/// Exit-Code von `shm doctor`: 0 ohne `fail`, 1 mit mindestens einem `fail`.
+fn doctor_exit(checks: &[Check]) -> i32 {
+    i32::from(checks.iter().any(|c| c.level == Level::Fail))
+}
+
+fn doctor_json(checks: &[Check]) -> serde_json::Value {
+    serde_json::json!({
+        "checks": checks
+            .iter()
+            .map(|c| serde_json::json!({
+                "id": c.id,
+                "status": c.level.as_str(),
+                "reason": c.reason,
+            }))
+            .collect::<Vec<_>>(),
+        "failed": checks.iter().filter(|c| c.level == Level::Fail).count(),
+    })
+}
+
+/// A1: Sammelpruefung — Daemon, fremde Manager, Config, Inhibitor, Pfade, Hyprland-Version.
+fn doctor(args: &Args) -> Result<i32, String> {
+    let daemon = daemon_client().and_then(|client| client.status().ok());
+    let suspects = engine::suspected_managers();
+    let config = load_config(args);
+    let path = state_path(args);
+    let state = if path.exists() {
+        StateFile::read(&path).map(Some)
+    } else {
+        Ok(None)
+    };
+    let ipc = Ipc::new();
+    let version = match &ipc {
+        Ok(ipc) => ipc.version(),
+        Err(e) => Err(e.clone()),
+    };
+    let ipc_reachable = ipc.as_ref().map(|_| ()).map_err(Clone::clone);
+    let inhibitors = lid::list_inhibitors().map_err(|e| e.to_string());
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+
+    let checks = vec![
+        check_daemon(daemon.as_ref(), &suspects),
+        check_foreign_managers(&suspects),
+        check_config(&config),
+        check_inhibitor(&inhibitors),
+        check_runtime(runtime_dir.as_deref(), &ipc_reachable, &state),
+        check_hyprland(&version, expected_hyprland().as_deref()),
+    ];
+
+    if args.json {
+        print_json(&doctor_json(&checks))?;
+    } else {
+        for check in &checks {
+            println!("{:<5} {:<17} {}", check.level.as_str(), check.id, check.reason);
+        }
+    }
+    Ok(doctor_exit(&checks))
 }
 
 fn daemon(args: &Args) -> Result<i32, String> {
@@ -604,4 +1310,221 @@ mod tests {
         assert_eq!(rule.transform, Some(Transform::Name("flipped-90".into())));
     }
 
+    #[test]
+    fn json_flag_and_new_commands_parse() {
+        assert!(parse_args(&["status", "--json"]).unwrap().json);
+        assert!(parse_args(&["doctor", "--json"]).unwrap().json);
+        assert_eq!(parse_args(&["undo"]).unwrap().cmd, "undo");
+        let explain = parse_args(&["explain", "DP-5"]).unwrap();
+        assert_eq!(explain.cmd, "explain");
+        assert_eq!(explain.rest, vec!["DP-5"]);
+    }
+
+    fn head(name: &str) -> crate::wlr::HeadView {
+        crate::wlr::HeadView {
+            name: name.into(),
+            description: String::new(),
+            make: "LG Electronics".into(),
+            model: "22EA63".into(),
+            serial: "0x01010101".into(),
+            enabled: true,
+            position: (0, 0),
+            transform: 1,
+            scale: 1.0,
+            vrr: false,
+            current_mode: None,
+            modes: vec![],
+        }
+    }
+
+    fn monitor(name: &str, x: i32, y: i32) -> crate::hypr::MonitorInfo {
+        serde_json::from_str(&format!(
+            r#"{{"id":1,"name":"{name}","width":1920,"height":1080,"refreshRate":60.0,
+                 "x":{x},"y":{y},"transform":1,"scale":1.0,"disabled":false,"vrr":false}}"#
+        ))
+        .unwrap()
+    }
+
+    /// A2: das JSON traegt dieselben Werte wie die Textausgabe.
+    #[test]
+    fn status_json_carries_the_values_of_the_text_output() {
+        let config = Config::parse(
+            "[[output]]\nmake = \"LG Electronics\"\nposition = [100, 0]\n",
+            std::path::Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let heads = vec![head("DP-5")];
+        let monitors = vec![monitor("DP-5", 5, 7)];
+        let plan = engine::plan(&config, &heads, &monitors);
+        let json = direct_status_json(
+            (4, 4),
+            &heads,
+            &monitors,
+            &plan,
+            None,
+            std::path::Path::new("/tmp/state.json"),
+            &[],
+        );
+
+        let output = &json["outputs"][0];
+        assert_eq!(output["name"], "DP-5");
+        assert_eq!(output["rule"], "make=LG Electronics");
+        // Die Textausgabe druckt "1920x1080@60.000Hz pos 0,0 scale 1 transform 90 vrr aus".
+        assert_eq!(output["current"]["mode"], "1920x1080");
+        assert_eq!(output["current"]["refresh"], 60.0);
+        assert_eq!(output["current"]["position"], "5,7");
+        assert_eq!(output["current"]["transform"], "90");
+        assert_eq!(output["current"]["enabled"], true);
+        // "Geplant: DP-5: position 5,7 -> 0,0" (layout_shift zieht nach 0,0)
+        assert_eq!(
+            output["planned"][0],
+            plan.entries[0].unmet[0].clone(),
+            "JSON und Text nennen dieselbe Abweichung"
+        );
+        assert_eq!(json["state"]["present"], false);
+        assert_eq!(json["first_manager"], serde_json::Value::Null);
+    }
+
+    /// A2: ein gesperrter Plan (B2) steht im JSON.
+    #[test]
+    fn status_json_reports_a_blocked_plan() {
+        let config = Config::parse(
+            "[[output]]\nname = \"DP-5\"\nenabled = false\n",
+            std::path::Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let mut dp = head("DP-5");
+        dp.make = String::new();
+        dp.model = String::new();
+        dp.serial = String::new();
+        let plan = engine::plan(&config, &[dp.clone()], &[monitor("DP-5", 0, 0)]);
+        let json = direct_status_json(
+            (4, 4),
+            &[dp],
+            &[monitor("DP-5", 0, 0)],
+            &plan,
+            None,
+            std::path::Path::new("/tmp/state.json"),
+            &[],
+        );
+        assert!(
+            json["blocked"].as_str().unwrap().contains("nie alles aus"),
+            "{json}"
+        );
+    }
+
+    /// A1: Exit-Code und JSON-Form von `shm doctor`.
+    #[test]
+    fn doctor_exit_code_follows_the_worst_check() {
+        let ok = Check {
+            id: "daemon",
+            level: Level::Ok,
+            reason: "laeuft".into(),
+        };
+        let warn = Check {
+            id: "config",
+            level: Level::Warn,
+            reason: "naja".into(),
+        };
+        let fail = Check {
+            id: "daemon",
+            level: Level::Fail,
+            reason: "weg".into(),
+        };
+        assert_eq!(doctor_exit(&[ok.clone(), warn.clone()]), 0);
+        assert_eq!(doctor_exit(&[ok.clone(), fail.clone()]), 1);
+        assert_eq!(doctor_exit(std::slice::from_ref(&fail)), 1);
+
+        let json = doctor_json(&[ok, warn, fail]);
+        assert_eq!(json["failed"], 1);
+        assert_eq!(json["checks"].as_array().unwrap().len(), 3);
+        assert_eq!(json["checks"][2]["id"], "daemon");
+        assert_eq!(json["checks"][2]["status"], "fail");
+        // jq-pruefbar: valides JSON mit englischen Schluesseln.
+        let text = serde_json::to_string(&json).unwrap();
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, json);
+    }
+
+    #[test]
+    fn doctor_checks_report_the_daemon_and_foreign_managers() {
+        let running = shm_dbus::Status {
+            manager: "shmd".into(),
+            other_manager: false,
+            version: "0.3.0".into(),
+            lid_policy: "suspend".into(),
+            lid_only_without_external: true,
+        };
+        let healthy = check_daemon(Some(&running), &["shmd (PID 1)".to_string()]);
+        assert_eq!(healthy.level, Level::Ok);
+
+        let foreign = shm_dbus::Status {
+            other_manager: true,
+            ..running.clone()
+        };
+        assert_eq!(check_daemon(Some(&foreign), &[]).level, Level::Fail);
+        assert_eq!(check_daemon(None, &[]).level, Level::Fail);
+        assert_eq!(
+            check_foreign_managers(&["shmd (PID 1)".to_string()]).level,
+            Level::Ok,
+            "der eigene Daemon ist kein fremder Manager"
+        );
+        assert_eq!(
+            check_foreign_managers(&["kanshi (PID 7)".to_string()]).level,
+            Level::Fail
+        );
+    }
+
+    #[test]
+    fn doctor_config_and_hyprland_checks() {
+        let good = Config::parse(
+            "[[output]]\nmake = \"LG\"\n",
+            std::path::Path::new("/tmp/t.toml"),
+        );
+        assert_eq!(check_config(&good).level, Level::Ok);
+        let bad = Config::parse(
+            "[[output]]\nenabled = false\n",
+            std::path::Path::new("/tmp/t.toml"),
+        );
+        assert_eq!(check_config(&bad).level, Level::Fail);
+
+        let text = "Hyprland 0.57.2 built from branch v0.57.2\nDate: …".to_string();
+        assert_eq!(hyprland_version(&text).as_deref(), Some("0.57.2"));
+        assert_eq!(check_hyprland(&Ok(text.clone()), Some("0.57.2")).level, Level::Ok);
+        assert_eq!(check_hyprland(&Ok(text), Some("0.58.0")).level, Level::Warn);
+        assert_eq!(check_hyprland(&Err("kein Socket".into()), None).level, Level::Fail);
+    }
+
+    #[test]
+    fn doctor_runtime_check_reports_the_missing_pieces() {
+        let dir = std::env::temp_dir();
+        let ok = check_runtime(Some(&dir), &Ok(()), &Ok(None));
+        assert_eq!(ok.level, Level::Warn, "Zustandsdatei fehlt nur als Warnung");
+
+        let missing_dir = check_runtime(
+            Some(std::path::Path::new("/gibt/es/nicht")),
+            &Ok(()),
+            &Ok(None),
+        );
+        assert_eq!(missing_dir.level, Level::Fail);
+        assert_eq!(
+            check_runtime(Some(&dir), &Err("kein Socket".into()), &Ok(None)).level,
+            Level::Fail
+        );
+        assert_eq!(check_runtime(None, &Ok(()), &Ok(None)).level, Level::Fail);
+    }
+
+    #[test]
+    fn doctor_inhibitor_check_reads_the_logind_answer() {
+        let held = vec![lid::Inhibitor {
+            what: "handle-lid-switch".into(),
+            who: "shmd".into(),
+            why: "…".into(),
+            mode: "block".into(),
+            uid: 1000,
+        }];
+        assert_eq!(check_inhibitor(&Ok(held)).level, Level::Ok);
+        assert_eq!(check_inhibitor(&Ok(vec![])).level, Level::Warn);
+        assert_eq!(check_inhibitor(&Err("kein Bus".into())).level, Level::Warn);
+    }
 }

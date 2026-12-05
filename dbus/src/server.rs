@@ -38,16 +38,22 @@ impl Service {
         Ok(())
     }
 
-    async fn apply(&self, #[zbus(connection)] conn: &zbus::Connection) -> Result<(), Error> {
-        self.backend.apply()?;
+    async fn apply(&self, #[zbus(connection)] conn: &zbus::Connection) -> Result<bool, Error> {
+        let applied = self.backend.apply()?;
         emit(conn, SIGNAL_OUTPUTS_CHANGED).await?;
-        Ok(())
+        Ok(applied)
     }
 
-    async fn reload(&self, #[zbus(connection)] conn: &zbus::Connection) -> Result<(), Error> {
-        self.backend.reload()?;
+    async fn undo(&self, #[zbus(connection)] conn: &zbus::Connection) -> Result<Vec<String>, Error> {
+        let restored = self.backend.undo()?;
+        emit(conn, SIGNAL_OUTPUTS_CHANGED).await?;
+        Ok(restored)
+    }
+
+    async fn reload(&self, #[zbus(connection)] conn: &zbus::Connection) -> Result<bool, Error> {
+        let applied = self.backend.reload()?;
         emit(conn, SIGNAL_CONFIG_CHANGED).await?;
-        Ok(())
+        Ok(applied)
     }
 
     async fn set_lid_policy(

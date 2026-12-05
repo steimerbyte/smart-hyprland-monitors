@@ -3,6 +3,7 @@ use zbus::message::{Header, Message};
 use zbus::names::ErrorName;
 
 const NO_SUCH_OUTPUT: &str = "org.hyprland.SmartMonitors1.Error.NoSuchOutput";
+const NO_UNDO: &str = "org.hyprland.SmartMonitors1.Error.NoUndo";
 const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
 const FAILED: &str = "org.freedesktop.DBus.Error.Failed";
 
@@ -13,6 +14,8 @@ const FAILED: &str = "org.freedesktop.DBus.Error.Failed";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     NoSuchOutput(String),
+    /// `Undo` ohne Schnappschuss — der Aufrufer meldet das als Aufruffehler (Exit 2).
+    NoUndo(String),
     InvalidArgs(String),
     Failed(String),
 }
@@ -21,6 +24,7 @@ impl Error {
     fn dbus_name(&self) -> &'static str {
         match self {
             Error::NoSuchOutput(_) => NO_SUCH_OUTPUT,
+            Error::NoUndo(_) => NO_UNDO,
             Error::InvalidArgs(_) => INVALID_ARGS,
             Error::Failed(_) => FAILED,
         }
@@ -28,7 +32,10 @@ impl Error {
 
     fn detail(&self) -> &str {
         match self {
-            Error::NoSuchOutput(m) | Error::InvalidArgs(m) | Error::Failed(m) => m,
+            Error::NoSuchOutput(m)
+            | Error::NoUndo(m)
+            | Error::InvalidArgs(m)
+            | Error::Failed(m) => m,
         }
     }
 }
@@ -73,6 +80,7 @@ impl From<zbus::Error> for Error {
         };
         match name.as_deref() {
             Some(NO_SUCH_OUTPUT) => Error::NoSuchOutput(detail),
+            Some(NO_UNDO) => Error::NoUndo(detail),
             Some(INVALID_ARGS) => Error::InvalidArgs(detail),
             _ => Error::Failed(detail),
         }

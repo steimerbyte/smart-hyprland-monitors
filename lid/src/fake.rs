@@ -75,6 +75,30 @@ impl FakeLogin1 {
     fn sleep(&self, flags: u64) {
         self.recorder.push(Call::Sleep(flags));
     }
+
+    /// Wie logind: die Inhibitoren, die gerade gehalten werden (`a(ssssuu)`).
+    fn list_inhibitors(&self) -> Vec<(String, String, String, String, u32, u32)> {
+        let uid = std::fs::metadata("/proc/self")
+            .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+            .unwrap_or(0);
+        self.recorder
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|call| match call {
+                Call::Inhibit { what, who, why, mode } => Some((
+                    what.clone(),
+                    who.clone(),
+                    why.clone(),
+                    mode.clone(),
+                    uid,
+                    std::process::id(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// Privater Bus samt Fake-logind. Beides endet mit dem `drop` dieses Werts.

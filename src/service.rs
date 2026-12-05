@@ -13,6 +13,7 @@ use shm_dbus as dbus;
 use crate::config::{self, Config, Rule, Transform};
 use crate::engine;
 use crate::hypr::{Ipc, MonitorInfo};
+use crate::state::StateFile;
 use crate::wlr::{Client, HeadChange, HeadView, ModeSel};
 
 pub struct Service {
@@ -28,6 +29,8 @@ struct Inner {
     effective: Option<bool>,
     lid_policy: lid::LidPolicy,
     lid_only_without_external: bool,
+    /// B3: der letzte Restore hat nichts bewirkt — nicht endlos wiederholen.
+    restore_blocked: bool,
 }
 
 impl Service {
@@ -51,6 +54,7 @@ impl Service {
                 effective,
                 lid_policy,
                 lid_only_without_external,
+                restore_blocked: false,
             }),
         }
     }
@@ -61,6 +65,9 @@ impl Service {
 
     /// Regeln gegen den Ist-Zustand halten (auch vom Ereignis-Thread benutzt).
     /// `true`, wenn dabei etwas angewendet wurde.
+    ///
+    /// Fehler werden nicht verschwiegen: kam eine Aenderung nicht an oder sperrt B2 den Plan,
+    /// meldet das auch der D-Bus-Aufrufer.
     pub fn reconcile(&self) -> Result<bool, String> {
         let inner = &mut *self.lock();
         let done = engine::reconcile(
@@ -70,11 +77,80 @@ impl Service {
             &self.state_path,
             inner.effective,
         )?;
+        if let Some(reason) = &done.plan.blocked {
+            return Err(format!("Plan nicht angewendet — {reason}"));
+        }
+        if let Some(outcome) = &done.outcome
+            && !outcome.verified()
+        {
+            let open: Vec<String> = outcome
+                .unmet
+                .iter()
+                .map(|(head, items)| format!("{head}: {}", items.join("; ")))
+                .collect();
+            return Err(format!(
+                "Aenderungen nicht angekommen — vermutlich haelt ein anderer \
+                 wlr-output-management-Client die Eintraege ({})",
+                open.join(" | ")
+            ));
+        }
+        // Der Zustand ist jetzt verifiziert — ein frueherer wirkungsloser Restore darf neu.
+        inner.restore_blocked = false;
         let applied = done.outcome.is_some();
         if applied {
             after_apply();
         }
+        self.restore_if_all_off(inner)?;
         Ok(applied)
+    }
+
+    /// B3: Hat ein fremder Akteur alle Ausgaenge ausgeschaltet, die der letzte gute Zustand
+    /// aktiv hatte, dann diesen Zustand wiederherstellen.
+    fn restore_if_all_off(&self, inner: &mut Inner) -> Result<(), String> {
+        let connected = self.ipc.monitors_all()?;
+        // Ohne Aufzeichnung gibt es nichts wiederherzustellen.
+        let Ok(state) = StateFile::read(&self.state_path) else {
+            return Ok(());
+        };
+        if !engine::all_outputs_off(&state, &connected) {
+            return Ok(());
+        }
+        if inner.restore_blocked {
+            eprintln!("shmd: Restore uebersprungen — der letzte Restore war wirkungslos");
+            return Ok(());
+        }
+        let Some(changes) = engine::restore_changes(&state, &connected) else {
+            eprintln!("shmd: alles aus, aber kein verifizierter aktiver Ausgang — kein Restore");
+            return Ok(());
+        };
+        let names: Vec<&str> = changes.keys().map(|k| k.as_str()).collect();
+        eprintln!("shmd: alle Ausgaenge aus — Restore aus dem letzten guten Zustand: {names:?}");
+        let outcome = match engine::apply_changes(&mut inner.client, &self.ipc, &changes) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                inner.restore_blocked = true;
+                return Err(format!("Restore fehlgeschlagen: {e}"));
+            }
+        };
+        let open: Vec<String> = outcome
+            .unmet
+            .iter()
+            .map(|(head, items)| format!("{head}: {}", items.join("; ")))
+            .collect();
+        let after = self.ipc.monitors_all()?;
+        if !engine::restore_had_effect(&after) {
+            // Nichts kam zurueck: nicht bei jedem Ereignis wiederholen.
+            inner.restore_blocked = true;
+            return Err(format!(
+                "Restore wirkungslos — kein Ausgang kam zurueck ({})",
+                open.join(" | ")
+            ));
+        }
+        if open.is_empty() {
+            eprintln!("shmd: Restore verifiziert");
+            return Ok(());
+        }
+        Err(format!("Restore mit Abweichungen ({})", open.join(" | ")))
     }
 
     /// Was beim geschlossenen Deckel zu tun ist.
@@ -121,9 +197,12 @@ impl Service {
         inner.client.refresh().map_err(dbus::Error::Failed)?;
         let heads = inner.client.heads();
         let monitors = self.ipc.monitors().map_err(dbus::Error::Failed)?;
+        // Die Sollwerte folgen demselben Layout-Versatz wie der Plan — sonst zeigte der
+        // Status Abweichungen, die der Plan gar nicht sieht.
+        let shift = engine::layout_shift(&inner.config, &heads);
         Ok(heads
             .iter()
-            .map(|head| output_of(head, &monitors, &inner.config))
+            .map(|head| output_of(head, &monitors, &inner.config, shift))
             .collect())
     }
 
@@ -141,19 +220,59 @@ impl Service {
         let change = change_of(patch, &head)?;
         let mut changes = HashMap::new();
         changes.insert(name.to_string(), change);
+        let monitors = self.ipc.monitors().map_err(dbus::Error::Failed)?;
+        let previous = StateFile::read(&self.state_path).ok();
+        let snapshot = engine::snapshot_before(
+            &heads,
+            &monitors,
+            &inner.config,
+            inner.effective,
+            &changes,
+            &self.state_path,
+        )
+        .map_err(dbus::Error::Failed)?;
         let outcome = engine::apply_changes(&mut inner.client, &self.ipc, &changes)
             .map_err(dbus::Error::Failed)?;
         if let Some((head, unmet)) = outcome.unmet.first() {
             return Err(dbus::Error::Failed(format!("{head}: {}", unmet.join("; "))));
         }
         let monitors = self.ipc.monitors().map_err(dbus::Error::Failed)?;
-        let state = engine::build_state(
+        let wants_off = patch.enabled == Some(false);
+        let mut state = engine::build_state(
             &inner.client.heads(),
             &monitors,
             &inner.config,
             inner.effective,
+            engine::good_by(Some(&outcome), &|target: &str| wants_off && target == name),
         );
+        engine::keep_good(previous.as_ref(), &mut state);
+        state.undo = Some(snapshot);
         state.write(&self.state_path).map_err(dbus::Error::Failed)
+    }
+
+    /// A3: den letzten Schnappschuss zuruecknehmen.
+    fn undo(&self) -> Result<Vec<String>, dbus::Error> {
+        let inner = &mut *self.lock();
+        let report = engine::undo(
+            &mut inner.client,
+            &self.ipc,
+            &inner.config,
+            &self.state_path,
+            inner.effective,
+        )
+        .map_err(dbus::Error::Failed)?;
+        let Some(report) = report else {
+            return Err(dbus::Error::NoUndo(
+                "kein Schnappschuss vorhanden — es wurde nichts angewendet".to_string(),
+            ));
+        };
+        if let Some((head, items)) = report.unmet.first() {
+            return Err(dbus::Error::Failed(format!(
+                "Zuruecknehmen nicht angekommen — {head}: {}",
+                items.join("; ")
+            )));
+        }
+        Ok(report.restored)
     }
 }
 
@@ -173,11 +292,15 @@ impl dbus::Backend for Service {
         self.set(name, &patch)
     }
 
-    fn apply(&self) -> Result<(), dbus::Error> {
-        self.reconcile().map(|_| ()).map_err(dbus::Error::Failed)
+    fn apply(&self) -> Result<bool, dbus::Error> {
+        self.reconcile().map_err(dbus::Error::Failed)
     }
 
-    fn reload(&self) -> Result<(), dbus::Error> {
+    fn undo(&self) -> Result<Vec<String>, dbus::Error> {
+        Service::undo(self)
+    }
+
+    fn reload(&self) -> Result<bool, dbus::Error> {
         let config = Config::load(&self.config_path).map_err(dbus::Error::Failed)?;
         {
             let mut inner = self.lock();
@@ -185,7 +308,7 @@ impl dbus::Backend for Service {
             inner.lid_only_without_external = config.lid.only_without_external();
             inner.config = config;
         }
-        self.reconcile().map(|_| ()).map_err(dbus::Error::Failed)
+        self.reconcile().map_err(dbus::Error::Failed)
     }
 
     fn set_lid_policy(
@@ -255,10 +378,15 @@ fn parse_policy(policy: &str) -> Result<lid::LidPolicy, dbus::Error> {
     }
 }
 
-fn output_of(head: &HeadView, monitors: &[MonitorInfo], config: &Config) -> dbus::Output {
+fn output_of(
+    head: &HeadView,
+    monitors: &[MonitorInfo],
+    config: &Config,
+    shift: (i32, i32),
+) -> dbus::Output {
     let current = current_of(head, monitors);
     let desired = match config.rule_for(&head.head_id()) {
-        Some(rule) => desired_of(rule, &current, head),
+        Some(rule) => desired_of(rule, &current, head, shift),
         None => current.clone(),
     };
     dbus::Output {
@@ -305,7 +433,12 @@ fn current_of(head: &HeadView, monitors: &[MonitorInfo]) -> dbus::OutputState {
     }
 }
 
-fn desired_of(rule: &Rule, current: &dbus::OutputState, head: &HeadView) -> dbus::OutputState {
+fn desired_of(
+    rule: &Rule,
+    current: &dbus::OutputState,
+    head: &HeadView,
+    shift: (i32, i32),
+) -> dbus::OutputState {
     let mut state = current.clone();
     if let Some(enabled) = rule.enabled {
         state.enabled = enabled;
@@ -317,7 +450,7 @@ fn desired_of(rule: &Rule, current: &dbus::OutputState, head: &HeadView) -> dbus
         state.refresh = refresh;
     }
     if let Some(position) = rule.position {
-        state.position = format!("{}x{}", position[0], position[1]);
+        state.position = format!("{}x{}", position[0] - shift.0, position[1] - shift.1);
     }
     if let Some(scale) = rule.scale {
         state.scale = scale;

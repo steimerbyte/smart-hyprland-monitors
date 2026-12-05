@@ -11,6 +11,17 @@ pub struct StateFile {
     /// und Anwenden deshalb wirkungslos blieb.
     pub effective: Option<bool>,
     pub outputs: Vec<OutputState>,
+    /// Schnappschuss der betroffenen Ausgaenge von **vor** dem letzten Anwenden.
+    /// `shm undo` stellt ihn wieder her und verbraucht ihn damit.
+    #[serde(default)]
+    pub undo: Option<Undo>,
+}
+
+/// Zustand der Ausgaenge, die beim letzten Anwenden angefasst wurden — davor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Undo {
+    pub unix_seconds: u64,
+    pub outputs: Vec<OutputState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,18 +39,28 @@ pub struct OutputState {
     pub vrr: bool,
     /// Identitaet der Regel, die beim Schreiben galt.
     pub rule: Option<String>,
+    /// Zeitpunkt, zu dem dieser Zustand zuletzt gegen die Regel verifiziert wurde.
+    /// Nur solche Eintraege gelten als „letzter guter Zustand" (B3).
+    #[serde(default)]
+    pub verified_at: Option<u64>,
+}
+
+/// Sekunden seit der Unix-Epoche — Zeitstempel fuer Zustand, Schnappschuss und Verifikation.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl StateFile {
     pub fn new(effective: Option<bool>, outputs: Vec<OutputState>) -> Self {
         Self {
-            version: 1,
-            unix_seconds: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            version: 2,
+            unix_seconds: now_secs(),
             effective,
             outputs,
+            undo: None,
         }
     }
 
@@ -98,6 +119,7 @@ mod tests {
                 transform: "90".into(),
                 vrr: false,
                 rule: Some("make=LG Electronics model=22EA63".into()),
+                verified_at: Some(1_700_000_000),
             }],
         )
     }
@@ -173,5 +195,36 @@ mod tests {
         let text = serde_json::to_string(&state).unwrap();
         assert!(text.contains("\"effective\":false"));
         assert_eq!(serde_json::from_str::<StateFile>(&text).unwrap(), state);
+    }
+
+    #[test]
+    fn undo_snapshot_survives_the_round_trip() {
+        let mut state = sample();
+        state.undo = Some(Undo {
+            unix_seconds: 42,
+            outputs: vec![OutputState {
+                enabled: false,
+                verified_at: None,
+                ..state.outputs[0].clone()
+            }],
+        });
+        let text = serde_json::to_string(&state).unwrap();
+        let back: StateFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.undo.as_ref().unwrap().unix_seconds, 42);
+        assert!(!back.undo.as_ref().unwrap().outputs[0].enabled);
+        assert_eq!(back, state);
+    }
+
+    #[test]
+    fn a_state_file_without_the_new_fields_still_parses() {
+        // 0.2.0 kannte weder `undo` noch `verified_at`.
+        let text = r#"{"version":1,"unix_seconds":7,"effective":null,"outputs":[{
+            "name":"DP-5","make":"LG","model":"22EA63","serial":"","enabled":true,
+            "mode":"1920x1080","refresh":60.0,"position":[0,0],"scale":1.0,
+            "transform":"90","vrr":false,"rule":null}]}"#;
+        let state: StateFile = serde_json::from_str(text).unwrap();
+        assert_eq!(state.undo, None);
+        assert_eq!(state.outputs[0].verified_at, None);
+        assert!(state.outputs[0].enabled);
     }
 }

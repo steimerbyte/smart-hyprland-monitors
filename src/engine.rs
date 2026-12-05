@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::config::{Config, ModeSpec, Rule, parse_mode};
+use crate::config::{Config, HeadId, ModeSpec, Rule, Transform, parse_mode};
 use crate::hypr::{Ipc, MonitorInfo};
-use crate::state::{OutputState, StateFile};
+use crate::state::{OutputState, StateFile, Undo, now_secs};
 use crate::wlr::{self, Client, HeadBase, HeadChange, HeadView, ModeSel, Status};
 
 pub fn transform_name(raw: u32) -> String {
@@ -124,15 +124,20 @@ pub struct PlanEntry {
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
     pub entries: Vec<PlanEntry>,
+    /// B2: Grund, warum der Plan nicht angewendet werden darf. `None` heisst anwendbar.
+    pub blocked: Option<String>,
 }
 
 impl Plan {
     pub fn needs_apply(&self) -> bool {
-        self.entries.iter().any(|e| !e.unmet.is_empty())
+        self.blocked.is_none() && self.entries.iter().any(|e| !e.unmet.is_empty())
     }
 
-    /// Nur die Heads, an denen sich etwas aendern soll.
+    /// Nur die Heads, an denen sich etwas aendern soll. Ein gesperrter Plan aendert nichts.
     pub fn changes(&self) -> HashMap<String, HeadChange> {
+        if self.blocked.is_some() {
+            return HashMap::new();
+        }
         self.entries
             .iter()
             .filter(|e| !e.unmet.is_empty())
@@ -174,10 +179,28 @@ pub fn is_internal(name: &str) -> bool {
     name.starts_with("eDP") || name.starts_with("LVDS") || name.starts_with("DSI")
 }
 
+/// Bleibt der Ausgang nach dem Plan aktiv? Ohne `enabled` in der Aenderung gilt der Ist-Zustand.
+fn stays_active(entry: &PlanEntry, monitors: &[MonitorInfo]) -> bool {
+    match entry.change.enabled {
+        Some(want) => want,
+        None => monitors
+            .iter()
+            .find(|m| m.name == entry.head)
+            .map(|m| !m.disabled)
+            .unwrap_or(false),
+    }
+}
+
 pub fn plan(config: &Config, heads: &[HeadView], monitors: &[MonitorInfo]) -> Plan {
     let mut entries = Vec::new();
     let internal_only = config.arrange.internal();
     let (shift_x, shift_y) = layout_shift(config, heads);
+    // B1: das interne Panel ist das einzige angeschlossene Anzeigegeraet mit Regel.
+    let ruled: Vec<&HeadView> = heads
+        .iter()
+        .filter(|h| config.rule_for(&h.head_id()).is_some())
+        .collect();
+    let panel_alone = ruled.len() == 1 && is_internal(&ruled[0].name);
     for head in heads {
         let Some(rule) = config.rule_for(&head.head_id()) else {
             entries.push(PlanEntry {
@@ -195,6 +218,10 @@ pub fn plan(config: &Config, heads: &[HeadView], monitors: &[MonitorInfo]) -> Pl
                     // "nur intern": die externen Ausgaenge aus, das Panel nach vorn.
                     change.enabled = Some(is_internal(&head.name));
                 }
+                if panel_alone && rule.enabled == Some(false) {
+                    // B1: `enabled = false` wird ignoriert — sonst bleibt nichts uebrig.
+                    change.enabled = Some(true);
+                }
                 if let Some((x, y)) = change.position {
                     change.position = Some((x - shift_x, y - shift_y));
                 }
@@ -210,7 +237,23 @@ pub fn plan(config: &Config, heads: &[HeadView], monitors: &[MonitorInfo]) -> Pl
             unmet,
         });
     }
-    Plan { entries }
+
+    // B2: ein Plan, der keinen Ausgang aktiv laesst, wird nicht angewendet.
+    let blocked = if entries.iter().any(|e| stays_active(e, monitors)) {
+        None
+    } else {
+        let names: Vec<&str> = entries.iter().map(|e| e.head.as_str()).collect();
+        Some(format!(
+            "nie alles aus: der Plan wuerde keinen Ausgang aktiv lassen ({})",
+            names.join(", ")
+        ))
+    };
+    if let Some(reason) = &blocked {
+        for entry in &mut entries {
+            entry.unmet.push(reason.clone());
+        }
+    }
+    Plan { entries, blocked }
 }
 
 /// Aktuelle Werte fuer die Konfiguration: IPC ist massgeblich, das Protokoll der Fallback.
@@ -405,22 +448,69 @@ pub fn suspected_managers() -> Vec<String> {
     found
 }
 
-pub fn build_state(
+/// B3: Welche Ausgaenge nach diesem Lauf als **guter Zustand** gelten.
+///
+/// Verifiziert heisst: die Aenderung kam an (oder es war nichts anzuwenden) und Hyprland hat
+/// die Konfiguration bestaetigt. Ein ausgeschalteter Ausgang ist nur dann ein guter Zustand,
+/// wenn er bewusst aus sein soll (`deliberate_off`) — sonst ist „aus" kein Zustand, den der
+/// Dienst wiederherstellen soll.
+pub fn good_by<'a>(
+    outcome: Option<&'a Outcome>,
+    deliberate_off: &'a dyn Fn(&str) -> bool,
+) -> impl Fn(&str, bool) -> bool + 'a {
+    move |name, enabled_now| {
+        let verified = match outcome {
+            None => true,
+            Some(o) => {
+                o.status == Status::Succeeded && !o.unmet.iter().any(|(head, _)| head == name)
+            }
+        };
+        verified && (enabled_now || deliberate_off(name))
+    }
+}
+
+/// B3: Ein Ausgang, dessen neuer Eintrag kein guter Zustand ist, behaelt seinen letzten
+/// verifizierten Eintrag — sonst verlöre der Dienst den Zustand, den er wiederherstellen soll,
+/// sobald ein fremder Akteur ihn ausschaltet.
+pub fn keep_good(previous: Option<&StateFile>, state: &mut StateFile) {
+    let Some(previous) = previous else {
+        return;
+    };
+    for old in &previous.outputs {
+        if !old.enabled || old.verified_at.is_none() {
+            continue;
+        }
+        let Some(slot) = state.outputs.iter_mut().find(|o| o.name == old.name) else {
+            continue;
+        };
+        if slot.verified_at.is_none() {
+            *slot = old.clone();
+        }
+    }
+}
+
+pub fn build_state<F>(
     heads: &[HeadView],
     monitors: &[MonitorInfo],
     config: &Config,
     effective: Option<bool>,
-) -> StateFile {
+    good: F,
+) -> StateFile
+where
+    F: Fn(&str, bool) -> bool,
+{
+    let now = now_secs();
     let outputs = heads
         .iter()
         .map(|head| {
             let current = monitors.iter().find(|m| m.name == head.name);
+            let enabled_now = current.map(|m| !m.disabled).unwrap_or(head.enabled);
             OutputState {
                 name: head.name.clone(),
                 make: head.make.clone(),
                 model: head.model.clone(),
                 serial: head.serial.clone(),
-                enabled: current.map(|m| !m.disabled).unwrap_or(head.enabled),
+                enabled: enabled_now,
                 mode: current.map(|m| format!("{}x{}", m.width, m.height)),
                 refresh: current.map(|m| m.refresh_rate),
                 position: current
@@ -430,10 +520,311 @@ pub fn build_state(
                 transform: transform_name(current.map(|m| m.transform).unwrap_or(head.transform)),
                 vrr: current.map(|m| m.vrr).unwrap_or(head.vrr),
                 rule: config.rule_for(&head.head_id()).map(|r| r.identity()),
+                verified_at: good(&head.name, enabled_now).then_some(now),
             }
         })
         .collect();
     StateFile::new(effective, outputs)
+}
+
+/// Hyprlands eigener Not-Ausgang: er entsteht, sobald alle echten Ausgaenge ausgeschaltet
+/// sind, und laesst sich nicht ausschalten (gemessen 2026-12-05, Hyprland 0.57.2).
+pub fn is_fallback(name: &str) -> bool {
+    name == "FALLBACK"
+}
+
+/// B3: Sind alle Ausgaenge aus, die der letzte gute Zustand aktiv hatte?
+///
+/// Geprueft wird `disabled` — die Hyprland-Eigenschaft. `dpmsStatus` zaehlt **nicht**: der
+/// Deckelpfad (DPMS aus am internen Panel) darf keinen Restore ausloesen.
+///
+/// Hyprland haelt bei „alles aus" von sich aus einen `FALLBACK`-Ausgang aktiv; er steht nicht
+/// fuer ein Anzeigegeraet, das der Dienst wiederherstellen muesste, und wuerde die Bedingung
+/// sonst nie erfuellen lassen. Kein angeschlossener Ausgang heisst ebenfalls kein Restore.
+pub fn all_outputs_off(state: &StateFile, connected: &[MonitorInfo]) -> bool {
+    let relevant: Vec<&MonitorInfo> = connected
+        .iter()
+        .filter(|m| !is_fallback(&m.name))
+        .filter(|m| {
+            state
+                .outputs
+                .iter()
+                .any(|o| o.name == m.name && o.enabled && o.verified_at.is_some())
+        })
+        .collect();
+    !relevant.is_empty() && relevant.iter().all(|m| m.disabled)
+}
+
+/// Ein aufgezeichneter Ausgang als Aenderung: wieder an, mit den zuletzt verifizierten Werten.
+fn snapshot_change(out: &OutputState) -> Result<HeadChange, String> {
+    let mode = match &out.mode {
+        None => None,
+        Some(text) => Some(match parse_mode(text)? {
+            ModeSpec::Preferred => ModeSel::Preferred,
+            ModeSpec::Size { width, height } => ModeSel::Size {
+                width,
+                height,
+                refresh_mhz: out.refresh.map(|hz| (hz * 1000.0).round() as i32),
+            },
+        }),
+    };
+    Ok(HeadChange {
+        enabled: Some(true),
+        mode,
+        position: Some((out.position[0], out.position[1])),
+        scale: Some(out.scale),
+        // "unbekannt" entsteht nur bei einem Transform-Wert > 7, den Hyprland nicht meldet;
+        // dann bleibt der Ausgang unangetastet.
+        transform: Some(Transform::Name(out.transform.clone()).to_wlr()?),
+        vrr: Some(out.vrr),
+    })
+}
+
+/// B3: Kam nach einem Restore ueberhaupt wieder ein Ausgang zurueck?
+///
+/// Hyprland rundet `scale` und meldet `vrr` je nach Lage anders, als es aufgezeichnet wurde —
+/// eine Abweichung heisst nicht, dass der Restore nichts bewirkt hat. Gemessen wird deshalb,
+/// ob wieder ein echter Ausgang an ist (Hyprlands `FALLBACK` zaehlt nicht).
+pub fn restore_had_effect(after: &[MonitorInfo]) -> bool {
+    after
+        .iter()
+        .any(|m| !m.disabled && !is_fallback(&m.name))
+}
+
+/// B3: Aenderungen, die den letzten guten Zustand wiederherstellen.
+///
+/// `None`, wenn es nichts wiederherzustellen gibt: kein verifizierter aktiver Ausgang
+/// unter den verbundenen — dann kaempft der Dienst nicht gegen die eigene Config.
+pub fn restore_changes(
+    state: &StateFile,
+    connected: &[MonitorInfo],
+) -> Option<HashMap<String, HeadChange>> {
+    let mut changes = HashMap::new();
+    for out in &state.outputs {
+        if !out.enabled || out.verified_at.is_none() || is_fallback(&out.name) {
+            continue;
+        }
+        if !connected.iter().any(|m| m.name == out.name) {
+            continue;
+        }
+        if let Ok(change) = snapshot_change(out) {
+            changes.insert(out.name.clone(), change);
+        }
+    }
+    (!changes.is_empty()).then_some(changes)
+}
+
+/// A3: Schnappschuss der betroffenen Ausgaenge **vor** dem Anwenden — und gleich in die
+/// Zustandsdatei, damit `shm undo` ihn auch nach einem Abbruch noch findet.
+pub fn snapshot_before(
+    heads: &[HeadView],
+    monitors: &[MonitorInfo],
+    config: &Config,
+    effective: Option<bool>,
+    changes: &HashMap<String, HeadChange>,
+    state_path: &Path,
+) -> Result<Undo, String> {
+    let mut pre = build_state(heads, monitors, config, effective, |_, _| false);
+    let outputs = pre
+        .outputs
+        .iter()
+        .filter(|o| changes.contains_key(&o.name))
+        .cloned()
+        .collect();
+    let undo = Undo {
+        unix_seconds: now_secs(),
+        outputs,
+    };
+    pre.undo = Some(undo.clone());
+    pre.write(state_path)?;
+    Ok(undo)
+}
+
+pub struct UndoReport {
+    /// Was zurueckgenommen wurde, je Ausgang eine Zeile.
+    pub restored: Vec<String>,
+    /// Abweichungen nach dem Zuruecknehmen; leer heisst verifiziert.
+    pub unmet: Vec<(String, Vec<String>)>,
+}
+
+fn describe_snapshot(out: &OutputState) -> String {
+    format!(
+        "{}: enabled={} mode={} refresh={} position={},{} scale={} transform={} vrr={}",
+        out.name,
+        out.enabled,
+        out.mode.as_deref().unwrap_or("-"),
+        out.refresh.map(|hz| format!("{hz:.3}")).unwrap_or_else(|| "-".into()),
+        out.position[0],
+        out.position[1],
+        out.scale,
+        out.transform,
+        out.vrr
+    )
+}
+
+/// A3: Was zurueckgenommen wuerde — ohne etwas anzufassen. Ausgaenge, die nicht mehr
+/// angeschlossen sind, werden uebersprungen.
+pub fn undo_plan(
+    snapshot: &Undo,
+    heads: &[HeadView],
+) -> (HashMap<String, HeadChange>, Vec<String>) {
+    let mut changes = HashMap::new();
+    let mut restored = Vec::new();
+    for out in &snapshot.outputs {
+        if !heads.iter().any(|h| h.name == out.name) {
+            continue;
+        }
+        let Ok(change) = snapshot_change(out) else {
+            continue;
+        };
+        restored.push(describe_snapshot(out));
+        changes.insert(out.name.clone(), change);
+    }
+    (changes, restored)
+}
+
+/// A3: den letzten Schnappschuss zuruecknehmen. `Ok(None)`: es gibt keinen.
+///
+/// Der Schnappschuss ist danach verbraucht — auch, wenn das Zuruecknehmen nicht ankam.
+pub fn undo(
+    client: &mut Client,
+    ipc: &Ipc,
+    config: &Config,
+    state_path: &Path,
+    effective: Option<bool>,
+) -> Result<Option<UndoReport>, String> {
+    let mut state = StateFile::read(state_path)?;
+    let Some(snapshot) = state.undo.take() else {
+        return Ok(None);
+    };
+    client.refresh()?;
+    let heads = client.heads();
+    let (changes, restored) = undo_plan(&snapshot, &heads);
+
+    let outcome = if changes.is_empty() {
+        None
+    } else {
+        Some(apply_changes(client, ipc, &changes)?)
+    };
+    let unmet = outcome
+        .as_ref()
+        .map(|o| o.unmet.clone())
+        .unwrap_or_default();
+
+    let monitors = ipc.monitors()?;
+    let mut after = build_state(
+        &heads,
+        &monitors,
+        config,
+        effective,
+        good_by(outcome.as_ref(), &|_| false),
+    );
+    keep_good(Some(&state), &mut after);
+    after.undo = None;
+    after.write(state_path)?;
+
+    Ok(Some(UndoReport { restored, unmet }))
+}
+
+/// A4: ein verglichenes Identitaetsfeld.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub field: String,
+    pub rule: String,
+    pub head: String,
+}
+
+/// A4: eine Regel, die nicht passte — samt den Feldern, die nicht uebereinstimmten.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rejected {
+    /// Nummer der Regel in der Config, ab 1.
+    pub number: usize,
+    pub identity: String,
+    pub mismatches: Vec<Field>,
+}
+
+/// A4: Warum ein Ausgang so behandelt wird.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Explanation {
+    pub head: String,
+    pub internal: bool,
+    /// Nummer (ab 1) und Identitaet der gewinnenden Regel — die erste passende gewinnt.
+    pub rule: Option<(usize, String)>,
+    /// Identitaetsfelder, die die gewinnende Regel verglichen hat.
+    pub compared: Vec<Field>,
+    /// Regeln, die nicht passten.
+    pub rejected: Vec<Rejected>,
+    /// Was die Deckel-Policy mit diesem Ausgang macht.
+    pub lid: String,
+}
+
+fn identity_fields(rule: &Rule, id: &HeadId) -> Vec<Field> {
+    let mut out = Vec::new();
+    for (key, value, have) in [
+        ("name", &rule.name, &id.name),
+        ("make", &rule.make, &id.make),
+        ("model", &rule.model, &id.model),
+        ("serial", &rule.serial, &id.serial),
+    ] {
+        if let Some(want) = value {
+            out.push(Field {
+                field: key.to_string(),
+                rule: want.clone(),
+                head: have.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Was die Deckel-Policy mit diesem Ausgang macht.
+pub fn lid_effect(config: &Config, internal: bool, external_active: bool) -> String {
+    if !internal {
+        return "Deckel zu: keine Aktion an diesem Ausgang — nur das interne Panel wird per \
+                DPMS geschaltet"
+            .to_string();
+    }
+    let policy = config.lid.policy().unwrap_or(lid::LidPolicy::Suspend);
+    let action = lid::evaluate(policy, config.lid.only_without_external(), external_active);
+    let what = match action {
+        lid::Action::Nothing => "nichts",
+        lid::Action::PanelOff => "internes Panel per DPMS aus",
+        lid::Action::Suspend => "Suspend",
+        lid::Action::LockAndSuspend => "Bildschirm sperren, dann Suspend",
+    };
+    format!("Deckel zu: {what}")
+}
+
+pub fn explain(config: &Config, head: &HeadView, external_active: bool) -> Explanation {
+    let id = head.head_id();
+    let mut rule = None;
+    let mut compared = Vec::new();
+    let mut rejected = Vec::new();
+    for (index, candidate) in config.output.iter().enumerate() {
+        let fields = identity_fields(candidate, &id);
+        if candidate.matches(&id) {
+            rule = Some((index + 1, candidate.identity()));
+            compared = fields;
+            break;
+        }
+        let mismatches = fields
+            .into_iter()
+            .filter(|f| f.rule != f.head)
+            .collect();
+        rejected.push(Rejected {
+            number: index + 1,
+            identity: candidate.identity(),
+            mismatches,
+        });
+    }
+    Explanation {
+        head: head.name.clone(),
+        internal: is_internal(&head.name),
+        rule,
+        compared,
+        rejected,
+        lid: lid_effect(config, is_internal(&head.name), external_active),
+    }
 }
 
 pub struct Reconcile {
@@ -455,6 +846,18 @@ pub fn reconcile(
     let monitors = ipc.monitors()?;
     let plan = plan(config, &heads, &monitors);
 
+    // Der letzte Schnappschuss bleibt stehen, solange nichts angewendet wird.
+    let previous_state = StateFile::read(state_path).ok();
+    let previous_undo = previous_state.as_ref().and_then(|s| s.undo.clone());
+    let snapshot = if plan.needs_apply() {
+        let changes = plan.changes();
+        Some(snapshot_before(
+            &heads, &monitors, config, effective, &changes, state_path,
+        )?)
+    } else {
+        previous_undo
+    };
+
     let outcome = if plan.needs_apply() {
         let changes = plan.changes();
         let outcome = apply_changes(client, ipc, &changes)?;
@@ -464,7 +867,23 @@ pub fn reconcile(
     };
 
     let monitors = ipc.monitors()?;
-    let state = build_state(&heads, &monitors, config, effective);
+    let deliberate_off = |name: &str| {
+        heads
+            .iter()
+            .find(|h| h.name == name)
+            .and_then(|h| config.rule_for(&h.head_id()))
+            .map(|rule| rule.enabled == Some(false))
+            .unwrap_or(false)
+    };
+    let mut state = build_state(
+        &heads,
+        &monitors,
+        config,
+        effective,
+        good_by(outcome.as_ref(), &deliberate_off),
+    );
+    keep_good(previous_state.as_ref(), &mut state);
+    state.undo = snapshot;
     state.write(state_path)?;
     Ok(Reconcile {
         plan,
@@ -775,7 +1194,13 @@ position = [4720, 0]
             Path::new("/tmp/t.toml"),
         )
         .unwrap();
-        let state = build_state(&[head("DP-5")], &[monitor("DP-5", 3, 4)], &config, Some(true));
+        let state = build_state(
+            &[head("DP-5")],
+            &[monitor("DP-5", 3, 4)],
+            &config,
+            Some(true),
+            |_, _| true,
+        );
         assert_eq!(state.effective, Some(true));
         assert_eq!(state.outputs.len(), 1);
         let out = &state.outputs[0];
@@ -783,6 +1208,89 @@ position = [4720, 0]
         assert_eq!(out.mode.as_deref(), Some("1920x1080"));
         assert_eq!(out.transform, "90");
         assert_eq!(out.rule.as_deref(), Some("make=LG Electronics model=22EA63"));
+        assert!(out.verified_at.is_some(), "verifizierter Zustand wird gestempelt");
+    }
+
+    #[test]
+    fn only_verified_outputs_get_a_stamp() {
+        let config = Config::parse("[[output]]\nmake = \"LG Electronics\"\n", Path::new("/tmp/t.toml"))
+            .unwrap();
+        let state = build_state(
+            &[head("DP-5")],
+            &[monitor("DP-5", 0, 0)],
+            &config,
+            None,
+            |name, _| name == "DP-5",
+        );
+        assert!(state.outputs[0].verified_at.is_some());
+        let unverified = build_state(
+            &[head("DP-5")],
+            &[monitor("DP-5", 0, 0)],
+            &config,
+            None,
+            |_, _| false,
+        );
+        assert_eq!(unverified.outputs[0].verified_at, None);
+    }
+
+    #[test]
+    fn good_by_follows_the_outcome_and_the_deliberate_off() {
+        let outcome = Outcome {
+            status: Status::Succeeded,
+            requested: vec![],
+            unmet: vec![("DP-5".to_string(), vec!["position 0,0 -> 10,0".to_string()])],
+        };
+        let good = good_by(Some(&outcome), &|_| false);
+        assert!(!good("DP-5", true), "Abweichung heisst kein guter Zustand");
+        assert!(good("HDMI-A-1", true));
+
+        // Hyprland hat die Konfiguration nicht bestaetigt: nichts gilt als gut.
+        let refused = Outcome {
+            status: Status::Cancelled,
+            requested: vec![],
+            unmet: vec![],
+        };
+        assert!(!good_by(Some(&refused), &|_| false)("DP-5", true));
+
+        // Ohne Anwenden stimmt der Ist-Zustand mit den Regeln ueberein.
+        assert!(good_by(None, &|_| false)("DP-5", true));
+
+        // Aus ist nur dann ein guter Zustand, wenn es bewusst so soll.
+        assert!(!good_by(None, &|_| false)("DP-5", false));
+        assert!(good_by(None, &|name: &str| name == "DP-5")("DP-5", false));
+    }
+
+    /// B3: der letzte gute Eintrag ueberlebt es, wenn ein Ausgang von aussen ausgeschaltet wird.
+    #[test]
+    fn keep_good_survives_an_external_switch_off() {
+        let good = StateFile {
+            version: 2,
+            unix_seconds: 1,
+            effective: Some(true),
+            outputs: vec![recorded("DP-5", true, true)],
+            undo: None,
+        };
+        let mut now = StateFile {
+            version: 2,
+            unix_seconds: 2,
+            effective: Some(true),
+            outputs: vec![recorded("DP-5", false, false)],
+            undo: None,
+        };
+        keep_good(Some(&good), &mut now);
+        assert!(now.outputs[0].enabled, "der gute Eintrag bleibt stehen");
+        assert!(now.outputs[0].verified_at.is_some());
+
+        // Ein Eintrag, der selbst gut ist, wird nicht ueberschrieben.
+        let mut fresh = StateFile {
+            version: 2,
+            unix_seconds: 3,
+            effective: Some(true),
+            outputs: vec![recorded("DP-5", false, true)],
+            undo: None,
+        };
+        keep_good(Some(&good), &mut fresh);
+        assert!(!fresh.outputs[0].enabled, "bewusst aus bleibt aus");
     }
 
     #[test]
@@ -792,5 +1300,323 @@ position = [4720, 0]
         assert_eq!(by_degree.transform, Some(3));
         assert_eq!(by_name.transform, Some(3));
         assert_eq!(Transform::Degrees(270), Transform::Degrees(270));
+    }
+
+    /// B1: das Panel ist das einzige Anzeigegeraet mit Regel — `enabled = false` wird ignoriert.
+    #[test]
+    fn b1_keeps_the_panel_on_when_it_is_the_only_ruled_output() {
+        let config = Config::parse(
+            "[[output]]\nname = \"eDP-1\"\nenabled = false\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let mut panel = head("eDP-1");
+        panel.make = String::new();
+        panel.model = String::new();
+        panel.serial = String::new();
+        // Ein externer Ausgang ohne Regel aendert nichts an B1.
+        let plan = plan(&config, &[panel.clone(), head("DP-5")], &[monitor("eDP-1", 0, 0)]);
+        let entry = plan.entries.iter().find(|e| e.head == "eDP-1").unwrap();
+        assert_eq!(entry.change.enabled, Some(true), "Panel muss an bleiben");
+        assert_eq!(plan.blocked, None);
+    }
+
+    /// B1 greift nicht, sobald ein zweites Anzeigegeraet eine Regel hat.
+    #[test]
+    fn b1_does_not_fire_with_a_second_ruled_output() {
+        let config = Config::parse(
+            "[[output]]\nname = \"eDP-1\"\nenabled = false\n\n\
+             [[output]]\nname = \"DP-5\"\nposition = [0, 0]\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let mut panel = head("eDP-1");
+        panel.make = String::new();
+        panel.model = String::new();
+        panel.serial = String::new();
+        let plan = plan(
+            &config,
+            &[panel, head("DP-5")],
+            &[monitor("eDP-1", 0, 0), monitor("DP-5", 0, 0)],
+        );
+        let entry = plan.entries.iter().find(|e| e.head == "eDP-1").unwrap();
+        assert_eq!(entry.change.enabled, Some(false));
+        assert_eq!(plan.blocked, None, "DP-5 bleibt aktiv");
+    }
+
+    /// B2: ein Plan, der alles ausschalten wuerde, wird nicht angewendet.
+    #[test]
+    fn b2_blocks_a_plan_that_leaves_no_output_active() {
+        let config = Config::parse(
+            "[[output]]\nname = \"eDP-1\"\nenabled = false\n\n\
+             [[output]]\nname = \"DP-5\"\nenabled = false\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let mut panel = head("eDP-1");
+        panel.make = String::new();
+        panel.model = String::new();
+        panel.serial = String::new();
+        let plan = plan(
+            &config,
+            &[panel, head("DP-5")],
+            &[monitor("eDP-1", 0, 0), monitor("DP-5", 0, 0)],
+        );
+        assert!(plan.blocked.is_some(), "Plan muss gesperrt sein: {plan:?}");
+        assert!(!plan.needs_apply(), "gesperrter Plan wird nicht angewendet");
+        assert!(plan.changes().is_empty(), "gesperrter Plan aendert nichts");
+        assert!(
+            plan.entries.iter().all(|e| e
+                .unmet
+                .iter()
+                .any(|u| u.contains("nie alles aus"))),
+            "der Grund steht als offene Anforderung in jedem Eintrag: {plan:?}"
+        );
+    }
+
+    /// B2: ein Ausgang ohne Regel bleibt, wie er ist — ist er an, ist der Plan nicht gesperrt.
+    #[test]
+    fn b2_does_not_block_while_a_ruleless_output_stays_active() {
+        let config = Config::parse(
+            "[[output]]\nname = \"DP-5\"\nenabled = false\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let plan = plan(
+            &config,
+            &[head("DP-5"), head("HDMI-A-1")],
+            &[monitor("DP-5", 0, 0), monitor("HDMI-A-1", 0, 0)],
+        );
+        assert_eq!(plan.blocked, None);
+        assert!(plan.needs_apply());
+    }
+
+    fn off(name: &str) -> MonitorInfo {
+        let mut m = monitor(name, 0, 0);
+        m.disabled = true;
+        m
+    }
+
+    fn state_with(outputs: Vec<OutputState>) -> StateFile {
+        StateFile {
+            version: 2,
+            unix_seconds: 0,
+            effective: Some(true),
+            outputs,
+            undo: None,
+        }
+    }
+
+    /// B3: „alles aus" heisst `disabled` — DPMS zaehlt nicht, und ohne Ausgang gibt es nichts.
+    #[test]
+    fn all_outputs_off_ignores_dpms_and_needs_a_connected_output() {
+        let state = state_with(vec![recorded("DP-5", true, true), recorded("eDP-1", true, true)]);
+        assert!(!all_outputs_off(&state, &[]), "kein Ausgang verbunden");
+        assert!(all_outputs_off(&state, &[off("DP-5"), off("eDP-1")]));
+        assert!(!all_outputs_off(&state, &[off("DP-5"), monitor("eDP-1", 0, 0)]));
+
+        // Deckel zu: DPMS aus, aber nicht disabled.
+        let mut dpms_off = monitor("eDP-1", 0, 0);
+        dpms_off.dpms = false;
+        assert!(
+            !all_outputs_off(&state, &[off("DP-5"), dpms_off]),
+            "DPMS ist kein disabled"
+        );
+    }
+
+    /// B3: „wirkungslos" heisst: nach dem Restore ist kein echter Ausgang an.
+    #[test]
+    fn restore_had_effect_ignores_hyprlands_fallback() {
+        assert!(restore_had_effect(&[monitor("DP-5", 0, 0)]));
+        assert!(!restore_had_effect(&[off("DP-5")]));
+        assert!(
+            !restore_had_effect(&[off("DP-5"), monitor("FALLBACK", 0, 0)]),
+            "Hyprlands FALLBACK ist kein Erfolg des Restores"
+        );
+        assert!(!restore_had_effect(&[]));
+    }
+
+    /// B3: Hyprlands FALLBACK-Ausgang darf die Bedingung nicht verhindern.
+    #[test]
+    fn all_outputs_off_ignores_hyprlands_fallback_output() {
+        let state = state_with(vec![recorded("DP-5", true, true)]);
+        // Alles echte aus, Hyprland haelt FALLBACK aktiv.
+        assert!(all_outputs_off(&state, &[off("DP-5"), monitor("FALLBACK", 0, 0)]));
+        // Ohne aufgezeichneten aktiven Ausgang gibt es nichts wiederherzustellen.
+        let empty = state_with(vec![recorded("DP-5", false, true)]);
+        assert!(!all_outputs_off(&empty, &[off("DP-5"), monitor("FALLBACK", 0, 0)]));
+        // Ein Ausgang, den der gute Zustand nicht kannte, zaehlt nicht mit.
+        let unknown = state_with(vec![]);
+        assert!(!all_outputs_off(&unknown, &[off("DP-5")]));
+    }
+
+    fn recorded(name: &str, enabled: bool, verified: bool) -> OutputState {
+        OutputState {
+            name: name.into(),
+            make: "LG Electronics".into(),
+            model: "22EA63".into(),
+            serial: "0x01010101".into(),
+            enabled,
+            mode: Some("1920x1080".into()),
+            refresh: Some(60.0),
+            position: [100, 0],
+            scale: 1.25,
+            transform: "90".into(),
+            vrr: true,
+            rule: None,
+            verified_at: verified.then_some(1_700_000_000),
+        }
+    }
+
+    /// B3: wiederhergestellt wird nur ein verifizierter, aktiver, angeschlossener Ausgang.
+    #[test]
+    fn restore_needs_a_verified_active_connected_output() {
+        let state = state_with;
+        let connected = vec![off("DP-5")];
+
+        assert!(restore_changes(&state(vec![recorded("DP-5", true, true)]), &connected).is_some());
+        assert!(
+            restore_changes(&state(vec![recorded("DP-5", true, false)]), &connected).is_none(),
+            "nicht verifiziert heisst kein guter Zustand"
+        );
+        assert!(
+            restore_changes(&state(vec![recorded("DP-5", false, true)]), &connected).is_none(),
+            "Aufzeichnung ohne aktiven Ausgang"
+        );
+        assert!(
+            restore_changes(&state(vec![recorded("HDMI-A-1", true, true)]), &connected).is_none(),
+            "nicht angeschlossen"
+        );
+        assert!(restore_changes(&state(vec![]), &connected).is_none());
+        assert!(
+            restore_changes(&state(vec![recorded("FALLBACK", true, true)]), &connected).is_none(),
+            "Hyprlands FALLBACK ist kein Wiederherstellungsziel"
+        );
+    }
+
+    /// B3: der Restore nimmt die zuletzt verifizierten Werte.
+    #[test]
+    fn restore_rebuilds_the_recorded_values() {
+        let state = state_with(vec![recorded("DP-5", true, true)]);
+        let changes = restore_changes(&state, &[off("DP-5")]).unwrap();
+        let change = &changes["DP-5"];
+        assert_eq!(change.enabled, Some(true));
+        assert_eq!(change.position, Some((100, 0)));
+        assert_eq!(change.scale, Some(1.25));
+        assert_eq!(change.transform, Some(1), "transform \"90\" -> wlr 1");
+        assert_eq!(change.vrr, Some(true));
+        assert_eq!(
+            change.mode,
+            Some(ModeSel::Size {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: Some(60000)
+            })
+        );
+    }
+
+    /// A3: der Schnappschuss enthaelt nur die Ausgaenge, die angefasst werden.
+    #[test]
+    fn snapshot_holds_only_the_affected_outputs() {
+        let dir = std::env::temp_dir().join(format!("shm-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.json");
+        let config = Config::parse("[[output]]\nname = \"DP-5\"\n", Path::new("/tmp/t.toml"))
+            .unwrap();
+        let mut changes = HashMap::new();
+        changes.insert("DP-5".to_string(), HeadChange::default());
+
+        let undo = snapshot_before(
+            &[head("DP-5"), head("HDMI-A-1")],
+            &[monitor("DP-5", 7, 8), monitor("HDMI-A-1", 0, 0)],
+            &config,
+            Some(true),
+            &changes,
+            &path,
+        )
+        .unwrap();
+
+        assert_eq!(undo.outputs.len(), 1);
+        assert_eq!(undo.outputs[0].name, "DP-5");
+        assert_eq!(undo.outputs[0].position, [7, 8]);
+        // Er liegt schon in der Datei, bevor angewendet wird.
+        let written = StateFile::read(&path).unwrap();
+        assert_eq!(written.undo.as_ref().unwrap().outputs, undo.outputs);
+        assert_eq!(written.outputs[0].verified_at, None, "vor dem Anwenden");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A3: `undo` nimmt die aufgezeichneten Werte und ueberspringt Ausgaenge, die weg sind.
+    #[test]
+    fn undo_plan_restores_recorded_values_and_skips_missing_heads() {
+        let snapshot = Undo {
+            unix_seconds: 1,
+            outputs: vec![recorded("DP-5", true, true), recorded("HDMI-A-1", true, true)],
+        };
+        let (changes, restored) = undo_plan(&snapshot, &[head("DP-5")]);
+        assert_eq!(changes.len(), 1);
+        assert!(changes.contains_key("DP-5"));
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0].starts_with("DP-5: enabled=true"), "{restored:?}");
+    }
+
+    /// A4: die erste passende Regel gewinnt; genannt werden die verglichenen Felder.
+    #[test]
+    fn explain_names_the_winning_rule_and_the_compared_fields() {
+        let config = Config::parse(
+            "[[output]]\nmake = \"Microstep\"\n\n\
+             [[output]]\nmake = \"LG Electronics\"\nmodel = \"22EA63\"\nposition = [0, 0]\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let explanation = explain(&config, &head("DP-5"), true);
+        let (number, identity) = explanation.rule.clone().expect("Regel 2 muss gewinnen");
+        assert_eq!(number, 2, "die erste passende Regel gewinnt");
+        assert_eq!(identity, "make=LG Electronics model=22EA63");
+        assert_eq!(
+            explanation.compared,
+            vec![
+                Field {
+                    field: "make".into(),
+                    rule: "LG Electronics".into(),
+                    head: "LG Electronics".into(),
+                },
+                Field {
+                    field: "model".into(),
+                    rule: "22EA63".into(),
+                    head: "22EA63".into(),
+                },
+            ]
+        );
+        assert_eq!(explanation.rejected.len(), 1, "Regel 1 passte nicht");
+        assert!(!explanation.internal);
+        assert!(explanation.lid.contains("keine Aktion"));
+    }
+
+    /// A4: passt keine Regel, nennt `explain` die Felder, die nicht uebereinstimmten.
+    #[test]
+    fn explain_reports_the_mismatching_fields() {
+        let config = Config::parse(
+            "[[output]]\nmake = \"LG Electronics\"\nmodel = \"22EA62\"\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let mut panel = head("eDP-1");
+        panel.model = "22EA63".into();
+        let explanation = explain(&config, &panel, false);
+        assert_eq!(explanation.rule, None);
+        assert_eq!(explanation.rejected.len(), 1);
+        let rejected = &explanation.rejected[0];
+        assert_eq!(rejected.number, 1);
+        assert_eq!(
+            rejected.mismatches,
+            vec![Field {
+                field: "model".into(),
+                rule: "22EA62".into(),
+                head: "22EA63".into(),
+            }]
+        );
+        assert!(explanation.internal);
+        assert!(explanation.lid.contains("Suspend"), "{}", explanation.lid);
     }
 }

@@ -93,17 +93,93 @@ enabled = true
 
 ```sh
 shm status                     # Ausgänge, Regeln, geplante Änderungen, Zustandsdatei
+shm status --json              # dasselbe maschinenlesbar (Schlüssel englisch)
 shm apply                      # Regeln jetzt anwenden und verifizieren
 shm apply --dry-run            # nur zeigen, was passieren würde
 shm set DP-5 position=0,1      # einmalig setzen, Config bleibt unverändert
+shm undo                       # letzte angewendete Änderung zurücknehmen
+shm explain DP-5               # warum ein Ausgang so behandelt wird
+shm doctor                     # Sammelprüfung (auch --json)
 shmd                           # Daemon
 ```
 
 Gemeinsame Schalter: `--config PATH`, `--state PATH`, `--bind-version N`,
-`--no-selfcheck`, `--verbose`.
+`--no-selfcheck`, `--json` (für `status` und `doctor`), `--verbose`.
 
 Exit-Codes: `0` alles verifiziert, `1` eine Änderung kam nicht an, `2` Aufruf- oder
 Config-Fehler.
+
+### `shm doctor`
+
+Ein Lauf, sechs Prüfungen, je `ok` / `warn` / `fail` mit einem Satz Grund:
+
+| Prüfung | Was geprüft wird |
+|---|---|
+| `daemon` | `shmd` antwortet auf dem Session-Bus und ist einziger Ausgangs-Client (`GetStatus.other_manager`, also das Ergebnis der Erst-Manager-Prüfung) |
+| `foreign-managers` | laufen `kanshi`, `wlr-randr`, `wayland-displays`? |
+| `config` | die Config parst, jede Regel hat mindestens eine Identität |
+| `lid-inhibitor` | hält jemand einen blockierenden `handle-lid-switch`-Inhibitor (logind, nur lesend) |
+| `runtime` | `XDG_RUNTIME_DIR`, Hyprland-IPC-Socket, Zustandsdatei |
+| `hyprland` | laufende Version gegen `upstream_tag` aus `versions.toml`; Abweichung = `warn` |
+
+Exit `0` ohne `fail`, `1` mit mindestens einem `fail`, `2` bei Aufruffehlern.
+`--json` liefert `{"checks":[{"id","status","reason"}],"failed":n}` — mit `jq` prüfbar:
+
+```sh
+shm doctor --json | jq -r '.checks[] | select(.status != "ok") | "\(.id): \(.reason)"'
+```
+
+Ohne laufenden Daemon führt `doctor` **keine** eigene Erst-Manager-Probe aus (ein zweiter
+Client wäre wirkungslos) — es meldet den fehlenden Daemon und die verdächtigen Prozesse.
+
+### `shm status --json`
+
+Schlüssel englisch, Werte wie in der Textausgabe:
+
+```json
+{
+  "source": "daemon",
+  "manager": "shmd", "version": "0.3.0", "first_manager": true,
+  "lid_policy": "suspend", "lid_only_without_external": true,
+  "outputs": [{
+    "name": "DP-5",
+    "identity": {"make": "LG Electronics", "model": "22EA63", "serial": "0x01010101"},
+    "rule": "make=LG Electronics model=22EA63",
+    "current": {"enabled": true, "mode": "1920x1080", "refresh": 60.0,
+                "position": "0x0", "scale": 1.0, "transform": "90", "vrr": false},
+    "desired": { "…": "nur im Daemon-Pfad" },
+    "planned": ["position"]
+  }],
+  "state": {"path": "…/state.json", "present": true, "effective": true,
+            "unix_seconds": 1796501023, "undo_available": false},
+  "suspected_managers": ["kanshi (PID 4711)"]
+}
+```
+
+`planned` sind die Abweichungen, die auch die Textausgabe nennt: im Daemon-Pfad die
+Feldnamen (`position`, `scale`, …), im direkten Pfad die Meldungen des Plans
+(`position 5,7 -> 0,0`). Ohne Daemon kommen `protocol` (angebotene/gebundene Version) und
+`blocked` (Grund eines gesperrten Plans) dazu; `first_manager` ist dann der in der
+Zustandsdatei vermerkte Wert der letzten Erst-Manager-Prüfung.
+
+### `shm undo`
+
+Vor jedem Anwenden legt der Daemon einen Schnappschuss der betroffenen Ausgänge in
+`state.json` ab (`undo`: Zeitstempel und je Ausgang `enabled`, Modus, Refresh, Position,
+Scale, Transform, VRR). `shm undo` stellt ihn wieder her und verbraucht ihn — auch, wenn das
+Zurücknehmen nicht ankam. Die Config wird nicht angefasst.
+
+- ohne Schnappschuss: klare Meldung, Exit `2`
+- Zurücknehmen kam nicht an: Exit `1` mit der Abweichung
+- Ausgänge, die nicht mehr angeschlossen sind, werden übersprungen
+
+### `shm explain <ausgang>`
+
+Nennt die gewinnende Regel (die erste passende gewinnt) samt den verglichenen
+Identitätsfeldern, alle Regeln, die nicht passten, mit den Feldern, die nicht
+übereinstimmten (`model: Ausgang '22EA63' != Regel '22EA62'`), ob der Ausgang intern ist und
+was die Deckel-Policy mit ihm macht. Unbekannter Name: Exit `2` mit der Liste der
+vorhandenen Ausgänge.
 
 ## Erst-Manager-Prüfung
 
@@ -129,6 +205,37 @@ Beobachtet werden die Ereignisse, die Hyprland 0.57.2 tatsächlich schickt:
 der Ist-Zustand neu gelesen und nur angewendet, wenn sich eine Regel vom Ist-Zustand
 unterscheidet.
 
+## Dynamische Regeln
+
+- **B1 „Letztes Anzeigegerät bleibt an":** Ist das interne Panel (`eDP*`, `LVDS*`, `DSI*`) das
+  einzige angeschlossene Anzeigegerät **mit Regel**, wird `enabled = false` für dieses Panel
+  ignoriert — es wird aktiviert. Der Deckelpfad ist davon nicht betroffen (DPMS, nicht
+  `disabled`).
+- **B2 „Nie alles aus":** Ein Plan, der keinen Ausgang aktiv ließe, wird nicht angewendet. Er
+  meldet das als offene Anforderung (`unmet`) mit Grund („nie alles aus: der Plan würde keinen
+  Ausgang aktiv lassen (…)"), `shm apply` endet mit Exit `1`, und am Bildschirm ändert sich
+  nichts. Ausgänge ohne Regel bleiben, wie sie sind — ist einer davon an, greift B2 nicht.
+- **B3 „Wiederherstellung":** Nach jedem `reconcile()` und bei jedem Monitor-Ereignis prüft
+  der Dienst, ob alle Ausgänge, die der letzte **gute** Zustand aktiv hatte, `disabled` sind.
+  Dann stellt er diesen Zustand wieder her (`apply_changes`, verifiziert über
+  `hyprctl monitors -j`).
+
+  „Gut" heißt: der Eintrag trägt `verified_at` — er wurde nach einem verifizierten Anwenden
+  aufgezeichnet. Ein Ausgang, der gerade aus ist, behält seinen letzten guten Eintrag, damit
+  der Dienst ihn wiederherstellen kann; ein bewusst ausgeschalteter Ausgang
+  (`enabled = false` in der Regel) gilt selbst als guter Zustand und wird nicht wieder
+  eingeschaltet.
+
+  Grenzen: kein Restore ohne angeschlossenen Ausgang, ohne aktiven Ausgang in der
+  Aufzeichnung, und höchstens ein Restore pro Ereignis. Ein Restore, nach dem kein Ausgang
+  zurückkam, wird nicht wiederholt (Meldung im Log). Abweichungen bei `scale`/`vrr` — Hyprland
+  rundet die Werte — werden als Fehler gemeldet, sperren aber keine weiteren Restores.
+
+  **Hyprland-Kante:** Schaltet ein fremder Akteur alle echten Ausgänge aus, legt Hyprland
+  0.57.2 von sich aus einen Ausgang `FALLBACK` an und hält ihn aktiv; er lässt sich nicht
+  ausschalten. `FALLBACK` zählt deshalb nicht als aktiver Ausgang und ist kein
+  Wiederherstellungsziel — sonst könnte die Bedingung „alles aus" nie eintreten.
+
 ## Verifikation
 
 `succeeded` von Hyprland ist **kein** Erfolgsbeleg (seit 0.57 kommt es immer, `test` ist
@@ -136,9 +243,18 @@ ein Stub). `shm apply`, `shm set` und der Daemon prüfen deshalb nach jeder Änd
 Hyprland-IPC (`j/monitors`), ob die gewünschten Werte angekommen sind, und melden
 Abweichungen mit Exit-Code 1.
 
+Über D-Bus reicht die CLI das Ergebnis des Daemons durch: meldet `shmd` einen Fehler
+(Plan gesperrt, Änderung nicht angekommen, Restore wirkungslos), endet `shm apply` /
+`shm set` mit Exit `1` und einer verständlichen Meldung statt „Regeln angewendet". Hat der
+Daemon nichts anzuwenden, sagt die CLI das auch — `Apply` und `Reload` liefern dafür `b`
+zurück (`true` = es wurde etwas angewendet).
+
 ## Zustandsdatei
 
 `$XDG_STATE_HOME/smart-hyprland-monitors/state.json` (sonst
 `~/.local/state/smart-hyprland-monitors/state.json`): Zeitstempel, `effective` aus der
 Erst-Manager-Prüfung und pro Ausgang Name, Identität, aktiver Modus, Position, Scale,
-Transform, VRR und die geltende Regel. Geschrieben wird atomar (Nebendatei + Rename).
+Transform, VRR, die geltende Regel und `verified_at` (Zeitpunkt der letzten verifizierten
+Anwendung — nur solche Einträge sind ein „guter Zustand" für B3). Dazu `undo`, der
+Schnappschuss von vor dem letzten Anwenden. Geschrieben wird atomar (Nebendatei + Rename).
+Dateien aus 0.2.0 lesen sich weiter; die neuen Felder fehlen dort einfach.

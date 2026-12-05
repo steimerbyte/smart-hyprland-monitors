@@ -156,6 +156,65 @@ pub fn hold_lid_inhibitor_on(conn: Connection) -> Result<LidInhibitor> {
     })
 }
 
+/// Ein Inhibitor, den logind gerade haelt — so, wie `ListInhibitors` ihn meldet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inhibitor {
+    pub what: String,
+    pub who: String,
+    pub why: String,
+    pub mode: String,
+    pub uid: u32,
+}
+
+/// Haelt jemand einen `handle-lid-switch`-Inhibitor im Modus `block`?
+///
+/// Fuer `shm doctor`: nur lesen, nichts anfordern.
+pub fn lid_inhibitor_held(inhibitors: &[Inhibitor]) -> bool {
+    inhibitors
+        .iter()
+        .any(|i| i.what.split_whitespace().any(|w| w == "handle-lid-switch") && i.mode == "block")
+}
+
+/// Inhibitoren auf dem System-Bus — nur lesen.
+pub fn list_inhibitors() -> Result<Vec<Inhibitor>> {
+    list_inhibitors_on(Connection::system()?)
+}
+
+/// Inhibitoren auf einer beliebigen Bus-Adresse — fuer Tests gegen einen privaten Bus.
+pub fn list_inhibitors_at(address: &str) -> Result<Vec<Inhibitor>> {
+    list_inhibitors_on(connect(address)?)
+}
+
+/// Inhibitoren auf einer bestehenden Verbindung.
+///
+/// logind meldet `a(ssssu)` (what, who, why, mode, uid); seit systemd 257 kommt `pid` als
+/// sechstes Feld dazu. Beide Formen werden gelesen.
+pub fn list_inhibitors_on(conn: Connection) -> Result<Vec<Inhibitor>> {
+    let proxy = proxy(&conn)?;
+    let raw: Vec<(String, String, String, String, u32, u32)> =
+        match proxy.call("ListInhibitors", &()) {
+            Ok(raw) => raw,
+            Err(_) => {
+                let alt: Vec<(String, String, String, String, u32)> =
+                    proxy.call("ListInhibitors", &())?;
+                alt.into_iter().map(|(what, who, why, mode, uid)| {
+                    (what, who, why, mode, uid, 0)
+                })
+                .collect()
+            }
+        };
+    Ok(raw
+        .into_iter()
+        .map(|(what, who, why, mode, uid, _pid)| Inhibitor {
+            what,
+            who,
+            why,
+            mode,
+            uid,
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +258,38 @@ mod tests {
 
         // Lebensdauer: der Inhibitor besteht bis zum Drop.
         drop(inhibitor);
+    }
+
+    #[test]
+    fn list_inhibitors_sees_a_held_lid_inhibitor() {
+        let bus = PrivateBus::start("list");
+        assert!(
+            !lid_inhibitor_held(&list_inhibitors_at(bus.address()).expect("Liste lesen")),
+            "ohne Inhibitor haelt niemand den Deckel"
+        );
+
+        let _inhibitor = hold_lid_inhibitor_at(bus.address()).expect("Inhibitor holen");
+        let inhibitors = list_inhibitors_at(bus.address()).expect("Liste lesen");
+        assert_eq!(inhibitors.len(), 1);
+        assert_eq!(inhibitors[0].what, "handle-lid-switch");
+        assert_eq!(inhibitors[0].who, WHO);
+        assert_eq!(inhibitors[0].mode, "block");
+        assert!(lid_inhibitor_held(&inhibitors));
+    }
+
+    #[test]
+    fn only_a_blocking_lid_inhibitor_counts() {
+        let make = |what: &str, mode: &str| Inhibitor {
+            what: what.into(),
+            who: WHO.into(),
+            why: WHY.into(),
+            mode: mode.into(),
+            uid: 1000,
+        };
+        assert!(lid_inhibitor_held(&[make("handle-lid-switch", "block")]));
+        assert!(lid_inhibitor_held(&[make("sleep handle-lid-switch", "block")]));
+        assert!(!lid_inhibitor_held(&[make("handle-lid-switch", "delay")]));
+        assert!(!lid_inhibitor_held(&[make("sleep", "block")]));
     }
 
     #[test]

@@ -13,8 +13,9 @@ mod logind;
 mod fake;
 
 pub use logind::{
-    LidInhibitor, LidWatcher, Suspender, hold_lid_inhibitor, hold_lid_inhibitor_at,
-    hold_lid_inhibitor_on,
+    Inhibitor, LidInhibitor, LidWatcher, Suspender, hold_lid_inhibitor, hold_lid_inhibitor_at,
+    hold_lid_inhibitor_on, lid_inhibitor_held, list_inhibitors, list_inhibitors_at,
+    list_inhibitors_on,
 };
 
 /// Was der Deckel tun soll. Die Config-Werte dazu sind `ignore`, `suspend`, `lock-suspend`.

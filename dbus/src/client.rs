@@ -45,11 +45,18 @@ impl Client {
         Ok(self.proxy.call("SetOutput", &(name, fields))?)
     }
 
-    pub fn apply(&self) -> Result<(), Error> {
+    /// `true`, wenn der Daemon etwas angewendet hat.
+    pub fn apply(&self) -> Result<bool, Error> {
         Ok(self.proxy.call("Apply", &())?)
     }
 
-    pub fn reload(&self) -> Result<(), Error> {
+    /// Nimmt den letzten Schnappschuss zurück; die Zeilen nennen, was zurückgenommen wurde.
+    pub fn undo(&self) -> Result<Vec<String>, Error> {
+        Ok(self.proxy.call("Undo", &())?)
+    }
+
+    /// `true`, wenn der Daemon nach dem Neuladen etwas angewendet hat.
+    pub fn reload(&self) -> Result<bool, Error> {
         Ok(self.proxy.call("Reload", &())?)
     }
 

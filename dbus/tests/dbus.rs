@@ -99,6 +99,7 @@ enum Call {
     GetOutput(String),
     SetOutput(String, OutputPatch),
     Apply,
+    Undo,
     Reload,
     SetLidPolicy(String, bool),
 }
@@ -107,13 +108,19 @@ struct Mock {
     outputs: Mutex<Vec<Output>>,
     calls: Mutex<Vec<Call>>,
     status: Status,
+    undo: Vec<String>,
 }
 
 impl Mock {
     fn new() -> Arc<Mock> {
+        Self::with_undo(vec!["DP-5: enabled=true mode=1920x1080".to_string()])
+    }
+
+    fn with_undo(undo: Vec<String>) -> Arc<Mock> {
         Arc::new(Mock {
             outputs: Mutex::new(fixture()),
             calls: Mutex::new(Vec::new()),
+            undo,
             status: Status {
                 manager: "shmd".into(),
                 other_manager: false,
@@ -180,14 +187,22 @@ impl Backend for Mock {
         Ok(())
     }
 
-    fn apply(&self) -> Result<(), Error> {
+    fn apply(&self) -> Result<bool, Error> {
         self.calls.lock().unwrap().push(Call::Apply);
-        Ok(())
+        Ok(true)
     }
 
-    fn reload(&self) -> Result<(), Error> {
+    fn undo(&self) -> Result<Vec<String>, Error> {
+        self.calls.lock().unwrap().push(Call::Undo);
+        if self.undo.is_empty() {
+            return Err(Error::NoUndo("kein Schnappschuss".into()));
+        }
+        Ok(self.undo.clone())
+    }
+
+    fn reload(&self) -> Result<bool, Error> {
         self.calls.lock().unwrap().push(Call::Reload);
-        Ok(())
+        Ok(true)
     }
 
     fn set_lid_policy(&self, policy: &str, only_without_external: bool) -> Result<(), Error> {
@@ -434,8 +449,8 @@ fn apply_reload_and_lid_policy_reach_the_backend() {
     let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
     let client = Client::at(&bus.address).expect("client");
 
-    client.apply().expect("Apply");
-    client.reload().expect("Reload");
+    assert!(client.apply().expect("Apply"));
+    assert!(client.reload().expect("Reload"));
     client.set_lid_policy("suspend", true).expect("SetLidPolicy");
 
     assert_eq!(
@@ -445,6 +460,38 @@ fn apply_reload_and_lid_policy_reach_the_backend() {
             Call::Reload,
             Call::SetLidPolicy("suspend".into(), true),
         ]
+    );
+}
+
+#[test]
+fn undo_returns_the_restored_lines() {
+    let bus = PrivateBus::start();
+    let backend = Mock::new();
+    let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    assert_eq!(
+        client.undo().expect("Undo"),
+        vec!["DP-5: enabled=true mode=1920x1080".to_string()]
+    );
+    assert_eq!(backend.calls(), vec![Call::Undo]);
+}
+
+#[test]
+fn undo_without_snapshot_is_the_no_undo_error() {
+    let bus = PrivateBus::start();
+    let _server = serve_on(Mock::with_undo(vec![]), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    assert!(matches!(client.undo(), Err(Error::NoUndo(_))));
+
+    let err = bus
+        .raw_proxy()
+        .call::<_, _, Vec<String>>("Undo", &())
+        .expect_err("undo without snapshot must fail");
+    assert_eq!(
+        method_error_name(&err),
+        "org.hyprland.SmartMonitors1.Error.NoUndo"
     );
 }
 
@@ -567,6 +614,7 @@ fn introspection_lists_the_contract_members() {
         "GetOutput",
         "SetOutput",
         "Apply",
+        "Undo",
         "Reload",
         "SetLidPolicy",
         "GetStatus",

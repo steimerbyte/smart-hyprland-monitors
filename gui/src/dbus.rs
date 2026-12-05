@@ -64,11 +64,11 @@ impl Client {
     }
 
     pub fn apply(&self) -> Result<()> {
-        self.proxy.call("Apply", &()).context("Apply")
+        self.proxy.call::<_, _, bool>("Apply", &()).context("Apply").map(|_| ())
     }
 
     pub fn reload(&self) -> Result<()> {
-        self.proxy.call("Reload", &()).context("Reload")
+        self.proxy.call::<_, _, bool>("Reload", &()).context("Reload").map(|_| ())
     }
 
     pub fn set_lid_policy(&self, policy: &str, only_without_external: bool) -> Result<()> {

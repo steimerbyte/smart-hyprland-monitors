@@ -59,8 +59,14 @@ pub trait Backend: Send + Sync + 'static {
     fn list_outputs(&self) -> Result<Vec<Output>, Error>;
     fn get_output(&self, name: &str) -> Result<Output, Error>;
     fn set_output(&self, name: &str, patch: OutputPatch) -> Result<(), Error>;
-    fn apply(&self) -> Result<(), Error>;
-    fn reload(&self) -> Result<(), Error>;
+    /// `true`, wenn dabei etwas angewendet wurde — `false` heisst: die Regeln stimmen
+    /// bereits mit dem Ist-Zustand überein.
+    fn apply(&self) -> Result<bool, Error>;
+    /// Stellt den letzten Schnappschuss wieder her und verbraucht ihn.
+    /// `Error::NoUndo`, wenn es keinen gibt; die Zeilen nennen, was zurückgenommen wurde.
+    fn undo(&self) -> Result<Vec<String>, Error>;
+    /// Wie [`Backend::apply`], nach dem Neuladen der Config.
+    fn reload(&self) -> Result<bool, Error>;
     fn set_lid_policy(&self, policy: &str, only_without_external: bool) -> Result<(), Error>;
     fn status(&self) -> Status;
 }

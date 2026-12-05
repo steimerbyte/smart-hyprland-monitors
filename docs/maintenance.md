@@ -40,6 +40,9 @@ falschen Schlüssen. Gefragt wird die Paketdatenbank (pacman) oder die offiziell
 | Lua-Dispatcher | `src/service.rs::panel()` — `hl.dsp.dpms({ monitor = "eDP-1", action = "enable"\|"disable" })` | `src/config/lua/LuaBindings.cpp`, `meta/hl.meta.lua` im Hyprland-Tag | Der Klassiker: `hyprctl dispatch dpms off eDP-1` wird zu `hl.dispatch(dpms off eDP-1)` und ist ein Lua-Syntaxfehler, den Hyprland still verwirft. Nur die Tabellenform wirkt. |
 | `hyprctl`-JSON | `src/hypr.rs`, `src/service.rs` — Felder `name`, `width`, `height`, `refreshRate`, `x`, `y`, `transform`, `scale`, `disabled`, `dpmsStatus` | Ausgabe von `hyprctl monitors -j` | Feld umbenannt oder entfernt = Ausgang unsichtbar. |
 | Ereignisse | `src/daemon.rs` — `monitoradded`, `monitorremoved`, `focusedmon`, `dpms` | Socket2-Ereignisse von Hyprland | Umbenannt = Daemon reagiert nicht mehr auf Hotplug. |
+| `j/monitors all` | `src/hypr.rs::monitors_all()` — nur für B3 (Restore, wenn alles aus ist) | `hyprctl monitors all -j` | Ohne die inaktiven Ausgänge sieht der Dienst „alles aus" nicht. |
+| `FALLBACK` | `src/engine.rs::is_fallback()` | Hyprlands eigener Not-Ausgang | Hyprland legt ihn an, sobald alle echten Ausgänge aus sind, und hält ihn aktiv. Fehlt er oder heißt er anders, greift B3 nie bzw. zu früh — im Hyprland-Tag gegenlesen (`src/helpers/Monitor.cpp`). |
+| logind `ListInhibitors` | `lid/src/logind.rs::list_inhibitors_on()` — nur lesend, für `shm doctor` | `org.freedesktop.login1.Manager.ListInhibitors` | Signatur `a(ssssu)` (alt) bzw. `a(ssssuu)` (ab systemd 257, mit `pid`); beide werden gelesen. |
 
 Die Ereignisnamen stehen in Hyprland unter `src/events/` (`EventManager` / Hook-System) —
 nach einem Tag-Wechsel dort gegenlesen, nicht raten.
@@ -53,7 +56,9 @@ for d in dbus lid; do (cd $d && cargo build && cargo test && cargo clippy --all-
 ```
 
 `cargo test` deckt Engine, Identität, D-Bus und Deckel-Entscheidung ab; es braucht keine
-Sitzung.
+Sitzung. Dazu kommt `shm doctor`: es prüft Daemon, fremde Manager, Config, logind-Inhibitor,
+Laufzeitpfade und die Hyprland-Version in einem Lauf (Exit `0` ohne `fail`, `1` mit `fail`)
+und ist damit der erste Griff, wenn auf einer Maschine etwas nicht stimmt.
 
 Wenn ein Wayland-Host da ist (auf einem Runner `weston --backend=headless`, sonst die
 laufende Sitzung), kommt der E2E-Lauf dazu:
@@ -66,10 +71,13 @@ Er startet eine private Hyprland-Instanz, legt virtuelle Ausgänge über
 `hyprctl output create headless` an und prüft: Daemon sieht die Ausgänge, die Regel
 erzeugt eine geplante Abweichung, Hotplug (Abgang und Zugang) wird erkannt.
 
-**`Apply` bleibt dort SKIP.** Hyprland antwortet im verschachtelten Betrieb nicht auf
-`zwlr_output_configuration`; `shm apply` meldet trotzdem „Regeln angewendet (ueber shmd)".
-Ein SKIP ist nicht bestanden und muss im Bericht als nicht geprüft stehen. Die GUI-Tests (inkl. `tests/controller.rs` gegen einen Mock auf privatem Bus) laufen
-headless, brauchen aber die GTK-Bibliotheken.
+**`Apply` bleibt dort SKIP.** Der Test prüft `grep -q position` auf der Statusausgabe — im
+Daemon-Pfad steht `position` aber schon in der Tabellenüberschrift, die Prüfung kann dort also
+nie „ok" melden. Ein SKIP ist nicht bestanden und muss im Bericht als nicht geprüft stehen.
+Gemessen am 2026-12-05 (verschachtelt, Hyprland 0.57.2): der Daemon wendet dort **sehr wohl**
+an und verifiziert es über IPC — `shm apply` meldet dann „Regeln angewendet (ueber shmd)"
+oder ehrlich „Nichts angewendet …". Die GUI-Tests (inkl. `tests/controller.rs` gegen einen Mock
+auf privatem Bus) laufen headless, brauchen aber die GTK-Bibliotheken.
 
 ## Grenze: was nur die Workstation kann
 
