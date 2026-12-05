@@ -14,7 +14,7 @@ mod fake;
 
 pub use logind::{
     Inhibitor, LidInhibitor, LidWatcher, Suspender, hold_lid_inhibitor, hold_lid_inhibitor_at,
-    hold_lid_inhibitor_on, lid_inhibitor_held, list_inhibitors, list_inhibitors_at,
+    hold_lid_inhibitor_on, lid_closed, lid_inhibitor_held, list_inhibitors, list_inhibitors_at,
     list_inhibitors_on,
 };
 

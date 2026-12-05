@@ -79,6 +79,15 @@ impl LidWatcher {
     }
 }
 
+/// Aktueller Deckelzustand von logind — einmal gelesen, ohne Ereignisstrom.
+///
+/// Der Daemon braucht ihn, wenn ein Monitor-Ereignis die Deckel-Lage aendert (Kabel gezogen),
+/// ohne dass ein `LidClosed`-Ereignis kommt.
+pub fn lid_closed() -> Result<bool> {
+    let conn = Connection::system()?;
+    proxy(&conn)?.get_property(LID_CLOSED)
+}
+
 /// Suspend ueber logind.
 pub struct Suspender {
     proxy: Proxy<'static>,

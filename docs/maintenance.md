@@ -41,6 +41,8 @@ falschen Schlüssen. Gefragt wird die Paketdatenbank (pacman) oder die offiziell
 | `hyprctl`-JSON | `src/hypr.rs`, `src/service.rs` — Felder `name`, `width`, `height`, `refreshRate`, `x`, `y`, `transform`, `scale`, `disabled`, `dpmsStatus` | Ausgabe von `hyprctl monitors -j` | Feld umbenannt oder entfernt = Ausgang unsichtbar. |
 | Ereignisse | `src/daemon.rs` — `monitoradded`, `monitorremoved`, `focusedmon`, `dpms` | Socket2-Ereignisse von Hyprland | Umbenannt = Daemon reagiert nicht mehr auf Hotplug. |
 | `j/monitors all` | `src/hypr.rs::monitors_all()` — nur für B3 (Restore, wenn alles aus ist) | `hyprctl monitors all -j` | Ohne die inaktiven Ausgänge sieht der Dienst „alles aus" nicht. |
+| `dpmsStatus` in B3 | `src/engine.rs::all_outputs_off()` — ein Ausgang, der dunkel und noch `enabled` ist (Deckel zu), zählt nicht mit; ein `disabled` Ausgang bleibt in der Menge | `hyprctl monitors all -j`, `dpmsStatus` | `true` heißt an. Fehlt das Feld, gilt der Ausgang als an (`default = "dpms_on"`), sonst fiele B3 still aus. Gemessen 2026-12-05: eDP-1 `dpmsStatus=false` bei geschlossenem Deckel, die externen `true`. |
+| logind `LidClosed` | `lid/src/logind.rs::lid_closed()` — einmal gelesen, für die Deckel-Aktion bei Monitor-Ereignissen (`src/daemon.rs::lid_on_monitor_event()`) | `org.freedesktop.login1.Manager` Eigenschaft `LidClosed` | Wird das Property umbenannt oder liefert logind es nicht, bewertet der Daemon den Deckel bei Monitor-Ereignissen nicht neu (Log: „Deckelzustand nicht lesbar") — der Lid-Pfad über `LidWatcher` bleibt. |
 | `FALLBACK` | `src/engine.rs::is_fallback()` | Hyprlands eigener Not-Ausgang | Hyprland legt ihn an, sobald alle echten Ausgänge aus sind, und hält ihn aktiv. Fehlt er oder heißt er anders, greift B3 nie bzw. zu früh — im Hyprland-Tag gegenlesen (`src/helpers/Monitor.cpp`). |
 | logind `ListInhibitors` | `lid/src/logind.rs::list_inhibitors_on()` — nur lesend, für `shm doctor` | `org.freedesktop.login1.Manager.ListInhibitors` | Signatur `a(ssssu)` (alt) bzw. `a(ssssuu)` (ab systemd 257, mit `pid`); beide werden gelesen. |
 
@@ -71,6 +73,12 @@ Er startet eine private Hyprland-Instanz, legt virtuelle Ausgänge über
 `hyprctl output create headless` an und prüft: Daemon sieht die Ausgänge, die Regel wird
 **angewendet** (Scale 1.5 steht danach am Ausgang), Hotplug (Abgang und Zugang) wird
 erkannt, `shm status --json` liefert valides JSON.
+
+**Der E2E-Lauf fasst den System-Bus nicht an.** Er setzt `DBUS_SYSTEM_BUS_ADDRESS` auf den
+privaten Session-Bus von `dbus-run-session`: dort gibt es kein logind, also liest der Daemon
+weder den Deckelzustand noch kann er den echten Rechner suspendieren — auch nicht, wenn der
+Deckel während des Laufs zuklappt. Die Deckel-Kopplung an Monitor-Ereignisse (F2) ist damit
+**nicht** im E2E geprüft, sondern nur im Unit-Test (`src/daemon.rs`).
 
 **Angewendet wird im verschachtelten Betrieb, Hyprland meldet es nur nicht.** Die Änderung
 kommt am Ausgang an (`current.scale == 1.5` nach `shm apply`), aber Hyprland 0.57.2 schickt

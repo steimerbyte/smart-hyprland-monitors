@@ -34,10 +34,16 @@ pub struct MonitorInfo {
     pub disabled: bool,
     #[serde(default)]
     pub vrr: bool,
-    #[serde(rename = "dpmsStatus", default)]
+    #[serde(rename = "dpmsStatus", default = "dpms_on")]
     pub dpms: bool,
     #[serde(rename = "availableModes", default)]
     pub available_modes: Vec<String>,
+}
+
+/// Fehlt `dpmsStatus` (künftiges Hyprland), gilt der Ausgang als **an** — ein fehlendes Feld
+/// darf B3 nicht aufhalten, sonst fiele der Restore still aus.
+fn dpms_on() -> bool {
+    true
 }
 
 impl MonitorInfo {
@@ -258,5 +264,6 @@ mod tests {
         assert_eq!(monitor.serial, "");
         assert!(monitor.available_modes.is_empty());
         assert!(!monitor.vrr);
+        assert!(monitor.dpms, "fehlendes dpmsStatus heisst: an");
     }
 }

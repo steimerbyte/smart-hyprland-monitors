@@ -535,8 +535,11 @@ pub fn is_fallback(name: &str) -> bool {
 
 /// B3: Sind alle Ausgaenge aus, die der letzte gute Zustand aktiv hatte?
 ///
-/// Geprueft wird `disabled` — die Hyprland-Eigenschaft. `dpmsStatus` zaehlt **nicht**: der
-/// Deckelpfad (DPMS aus am internen Panel) darf keinen Restore ausloesen.
+/// Geprueft wird `disabled` — die Hyprland-Eigenschaft. Ein Ausgang, der **dunkel und trotzdem
+/// aktiv** ist (Deckel zu, DPMS aus am internen Panel), kann die Bedingung nie erfuellen und
+/// darf sie nicht blockieren: er ist ohnehin nicht wiederherstellbar, weil es nichts anzuzeigen
+/// gibt. Ein bereits ausgeschalteter Ausgang bleibt in der Menge — sonst waere „alles aus" nie
+/// feststellbar, falls Hyprland `dpmsStatus` fuer ausgeschaltete Ausgaenge als `false` meldet.
 ///
 /// Hyprland haelt bei „alles aus" von sich aus einen `FALLBACK`-Ausgang aktiv; er steht nicht
 /// fuer ein Anzeigegeraet, das der Dienst wiederherstellen muesste, und wuerde die Bedingung
@@ -545,6 +548,7 @@ pub fn all_outputs_off(state: &StateFile, connected: &[MonitorInfo]) -> bool {
     let relevant: Vec<&MonitorInfo> = connected
         .iter()
         .filter(|m| !is_fallback(&m.name))
+        .filter(|m| m.dpms || m.disabled)
         .filter(|m| {
             state
                 .outputs
@@ -1397,6 +1401,13 @@ position = [4720, 0]
         m
     }
 
+    /// Aktiv, aber per DPMS dunkel — der Deckel ist zu.
+    fn dark(name: &str) -> MonitorInfo {
+        let mut m = monitor(name, 0, 0);
+        m.dpms = false;
+        m
+    }
+
     fn state_with(outputs: Vec<OutputState>) -> StateFile {
         StateFile {
             version: 2,
@@ -1407,21 +1418,43 @@ position = [4720, 0]
         }
     }
 
-    /// B3: „alles aus" heisst `disabled` — DPMS zaehlt nicht, und ohne Ausgang gibt es nichts.
+    /// B3: „alles aus" heisst `disabled`; ein dunkles Panel (Deckel zu) blockiert den Restore
+    /// nicht — es gibt dort nichts anzuzeigen.
     #[test]
-    fn all_outputs_off_ignores_dpms_and_needs_a_connected_output() {
+    fn all_outputs_off_ignores_a_dark_panel_and_needs_a_connected_output() {
         let state = state_with(vec![recorded("DP-5", true, true), recorded("eDP-1", true, true)]);
         assert!(!all_outputs_off(&state, &[]), "kein Ausgang verbunden");
-        assert!(all_outputs_off(&state, &[off("DP-5"), off("eDP-1")]));
-        assert!(!all_outputs_off(&state, &[off("DP-5"), monitor("eDP-1", 0, 0)]));
-
-        // Deckel zu: DPMS aus, aber nicht disabled.
-        let mut dpms_off = monitor("eDP-1", 0, 0);
-        dpms_off.dpms = false;
+        assert!(all_outputs_off(&state, &[off("DP-5"), off("eDP-1")]), "alle relevanten disabled");
         assert!(
-            !all_outputs_off(&state, &[off("DP-5"), dpms_off]),
-            "DPMS ist kein disabled"
+            !all_outputs_off(&state, &[off("DP-5"), monitor("eDP-1", 0, 0)]),
+            "eDP-1 ist noch an"
         );
+        // Deckel zu, ein fremder Akteur schaltet DP-5 aus: genau dieser Fall muss den Restore
+        // ausloesen — das dunkle Panel darf ihn nicht verhindern.
+        assert!(
+            all_outputs_off(&state, &[off("DP-5"), dark("eDP-1")]),
+            "ein dunkles Panel darf den Restore nicht blockieren"
+        );
+    }
+
+    /// B3: Ist nur noch ein dunkler Ausgang uebrig, gibt es nichts wiederherzustellen.
+    #[test]
+    fn all_outputs_off_needs_more_than_a_dark_output() {
+        let state = state_with(vec![recorded("eDP-1", true, true)]);
+        assert!(
+            !all_outputs_off(&state, &[dark("eDP-1")]),
+            "nur dunkel heisst kein Restore"
+        );
+    }
+
+    /// B3: Ein ausgeschalteter Ausgang bleibt in der Menge, auch wenn Hyprland ihn als dunkel
+    /// meldet — sonst waere „alles aus" nie feststellbar.
+    #[test]
+    fn all_outputs_off_counts_a_disabled_output_even_when_reported_dark() {
+        let state = state_with(vec![recorded("DP-5", true, true)]);
+        let mut dark_off = off("DP-5");
+        dark_off.dpms = false;
+        assert!(all_outputs_off(&state, &[dark_off]));
     }
 
     /// B3: „wirkungslos" heisst: nach dem Restore ist kein echter Ausgang an.

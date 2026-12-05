@@ -17,6 +17,11 @@ BIN="${SHM_E2E_BIN:-$ROOT/target/release}"
 [ -x "$BIN/shmd" ] || BIN="$ROOT/target/debug"
 [ -x "$BIN/shmd" ] || { echo "SKIP: kein shmd gebaut"; exit 77; }
 
+# Der Daemon liest Deckel und Suspend vom System-Bus. Der Test zeigt ihn auf den privaten
+# Session-Bus: dort gibt es kein logind, also kann der Lauf nie den echten Rechner
+# suspendieren — auch nicht, wenn der Deckel waehrend des Tests zuklappt.
+export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+
 RT="$(mktemp -d /tmp/shm-e2e.XXXXXX)" || exit 1
 export XDG_RUNTIME_DIR="$RT"
 export XDG_CONFIG_HOME="$RT/cfg"

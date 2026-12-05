@@ -43,9 +43,14 @@ shm status                                   # muss "einziger Ausgangs-Client" s
 `shmd` hält den `handle-lid-switch`-Inhibitor und entscheidet selbst: bei geschlossenem
 Deckel nur das interne Panel per DPMS aus, wenn ein externer Ausgang aktiv ist — sonst
 Suspend über `SuspendWithFlags(0x10)` (überspringt fremde Inhibitoren, wie
-`systemctl suspend -i`). Nach jeder angewendeten Änderung startet er abgesetzt den Hook
-`~/.local/bin/monitor-sync` (Workspace-Rollen, `plugins-init`); ein anderer Pfad geht über
-`SHM_AFTER_APPLY`.
+`systemctl suspend -i`). Die Deckel-Aktion wird **auch bei Monitor-Ereignissen neu bewertet**
+(`monitoradded`, `monitorremoved`, `focusedmon`): Wird bei geschlossenem Deckel das letzte
+externe Kabel gezogen, kommt kein Lid-Ereignis — die Policy greift dann trotzdem, weil der
+Daemon den Deckelzustand aus logind (`LidClosed`) liest. Gehandelt wird nur bei geschlossenem
+Deckel und nur, wenn die Lage eine andere Aktion verlangt als die zuletzt ausgeführte; ein
+unveränderter Zustand suspendiert nicht erneut. Nach jeder angewendeten Änderung startet er
+abgesetzt den Hook `~/.local/bin/monitor-sync` (Workspace-Rollen, `plugins-init`); ein anderer
+Pfad geht über `SHM_AFTER_APPLY`.
 
 Super+P (`~/.local/bin/display-mode`) schreibt `[arrange] layout` in der Config und ruft
 `shm reload`.
@@ -225,6 +230,13 @@ unterscheidet.
   der Dienst ihn wiederherstellen kann; ein bewusst ausgeschalteter Ausgang
   (`enabled = false` in der Regel) gilt selbst als guter Zustand und wird nicht wieder
   eingeschaltet.
+
+  **Dunkle Ausgänge blockieren den Restore nicht.** Ein Ausgang, der per DPMS aus ist, aber
+  noch `enabled` (Deckel zu: das interne Panel), kann die Bedingung „alle aus" nie erfüllen —
+  er würde sie sonst dauerhaft verhindern. Er zählt deshalb nicht mit; wiederhergestellt wird
+  trotzdem, was der gute Zustand aktiv hatte. Ein bereits `disabled` Ausgang bleibt in der
+  Menge, auch wenn Hyprland ihn als dunkel meldet. Ist **kein** verbundener Ausgang übrig, der
+  weder dunkel noch `FALLBACK` ist, gibt es keinen Restore.
 
   Grenzen: kein Restore ohne angeschlossenen Ausgang, ohne aktiven Ausgang in der
   Aufzeichnung, und höchstens ein Restore pro Ereignis. Ein Restore, nach dem kein Ausgang
