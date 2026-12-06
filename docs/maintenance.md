@@ -45,6 +45,10 @@ falschen Schlüssen. Gefragt wird die Paketdatenbank (pacman) oder die offiziell
 | logind `LidClosed` | `lid/src/logind.rs::lid_closed()` — einmal gelesen, für die Deckel-Aktion bei Monitor-Ereignissen (`src/daemon.rs::lid_on_monitor_event()`) | `org.freedesktop.login1.Manager` Eigenschaft `LidClosed` | Wird das Property umbenannt oder liefert logind es nicht, bewertet der Daemon den Deckel bei Monitor-Ereignissen nicht neu (Log: „Deckelzustand nicht lesbar") — der Lid-Pfad über `LidWatcher` bleibt. |
 | `FALLBACK` | `src/engine.rs::is_fallback()` | Hyprlands eigener Not-Ausgang | Hyprland legt ihn an, sobald alle echten Ausgänge aus sind, und hält ihn aktiv. Fehlt er oder heißt er anders, greift B3 nie bzw. zu früh — im Hyprland-Tag gegenlesen (`src/helpers/Monitor.cpp`). |
 | logind `ListInhibitors` | `lid/src/logind.rs::list_inhibitors_on()` — nur lesend, für `shm doctor` | `org.freedesktop.login1.Manager.ListInhibitors` | Signatur `a(ssssu)` (alt) bzw. `a(ssssuu)` (ab systemd 257, mit `pid`); beide werden gelesen. |
+| Lua-Dispatcher `hl.workspace_rule` | `src/roles.rs::workspace_rule_call()` — die Workspace-Regel zur Laufzeit | `src/config/lua/bindings/LuaBindingsConfigRules.cpp` (`hlWorkspaceRule`), `meta/hl.meta.lua` im Hyprland-Tag | Die Regel ersetzt nur den Monitor (`mergeLeft` ueberschreibt gesetzte Felder) und stoesst `REFRESH_MONITOR_STATES` an. Ohne `persistent = true` legt Hyprland den Workspace nicht an und zieht keinen nach. |
+| Lua-Dispatcher `hl.dsp.workspace.move` | `src/roles.rs::workspace_move_call()` — vorhandene Workspaces nachziehen | `src/config/lua/bindings/LuaBindingsDispatchers.cpp` (`hlWorkspaceMove`), `src/state/workspace/PlacementController.cpp` | `workspace` muss gesetzt sein, sonst wird der **aktive** Workspace verschoben. Ein nicht existierender Workspace meldet „Workspace not found" (Warnung, kein Fehler). Gemessen 2026-12-06: verschiebt einen leeren Workspace. |
+| `j/workspaces`, `j/workspacerules` | `src/hypr.rs::workspaces()`, `workspace_rules()` — Ist-Stand und Regeln | `hyprctl workspaces -j`, `hyprctl workspacerules -j` | Ohne diese beiden Kommandos weiss der Dienst nicht, was Hyprland gerade kennt — er schriebe dann bei jedem Ereignis erneut. |
+| `configreloaded` | `src/hypr.rs::parse_event()`, `src/daemon.rs` — der Ereignis-Pfad | `src/config/lua/ConfigManager.cpp` (postEvent) | Ein Reload baut die Workspace-Regeln neu auf: die zur Laufzeit geschriebenen sind weg. Ohne dieses Ereignis bliebe die Zuordnung auf dem Stand vor dem Reload. |
 
 Die Ereignisnamen stehen in Hyprland unter `src/events/` (`EventManager` / Hook-System) —
 nach einem Tag-Wechsel dort gegenlesen, nicht raten.
@@ -98,6 +102,24 @@ Seit 0.4.0 kommen zwei Prüfungen dazu:
   Ein zweiter Lauf **ohne** `shmd` (der Daemon wird dafür beendet) prüft den direkten Pfad —
   der Rettungsmodus soll auch helfen, wenn der Daemon klemmt.
 
+Seit 0.5.0 kommen vier Prüfungen zur **dynamischen Zuordnung** dazu (D1 und N+1):
+
+- **Die Rolle steht am Ausgang.** `shm status --json` muss für den Ausgang mit der Regel
+  `role = "left"` die Rolle `left` nennen.
+- **Die Regel steht auf dem Ausgang der Rolle.** `hyprctl workspacerules -j` muss den
+  Workspace der Rolle auf dem Ausgang der Rolle zeigen — geprüft wird der **Wert**, nicht
+  die Spaltenüberschrift.
+- **Der Workspace liegt auf dem Ausgang der Rolle** (`hyprctl workspaces -j`) — und ein
+  von Hand verschobener Workspace wird beim nächsten `shm apply` **zurückgezogen**.
+- **Die Zuordnung folgt der Ausgangsmenge.** Nach dem Hotplug (ein Ausgang weg, ein
+  neuer dazu) muss die Regel der Rolle „main" auf den **neuen** Ausgang zeigen: die
+  Zuordnung wird von selbst neu berechnet, ohne Reload.
+
+Die Prüfungen laufen an virtuellen Ausgängen. Für die Rolle zählt dort der **Name**
+(`name = "HEADLESS-1"`), weil virtuelle Ausgänge keine make/model/serial melden — die
+Identitäts-Zuordnung (Neu-Enumeration) ist nur am echten Ausgang prüfbar und dort
+Unit-Test (`src/roles.rs`).
+
 **Der E2E-Lauf fasst den System-Bus nicht an.** Er setzt `DBUS_SYSTEM_BUS_ADDRESS` auf den
 privaten Session-Bus von `dbus-run-session`: dort gibt es kein logind, also liest der Daemon
 weder den Deckelzustand noch kann er den echten Rechner suspendieren — auch nicht, wenn der
@@ -127,6 +149,19 @@ Release-Notes, nicht als „getestet" in den Bericht:
 - Ein Kabel-/Dock-Wechsel mit realen Monitoren (virtueller Hotplug ist im E2E abgedeckt).
 - Ob `apply` auf einem **headless Host** (weston) durchgeht: dort ist es ungetestet, im
   verschachtelten Betrieb antwortet Hyprland nicht.
+- **Die Zuordnung nach einer echten Neu-Enumeration** (`DP-5` → `DP-7`): die Rolle kommt
+  aus der Identität, das ist im Unit-Test (`src/roles.rs`) und am echten Ausgang geprüft —
+  ein echter Steckerwechsel ist es nicht.
+- **Ein vierter Monitor am echten Ausgang** (N+1): die automatische Platzierung am rechten
+  Rand ist Unit-Test; am echten Ausgang ist sie nicht geprüft.
+
+**Die frühere Grenze „die Workspace-Zuordnung braucht einen Reload" ist seit 0.5.0 weg.**
+Der Dienst schreibt die Zuordnung zur Laufzeit (`hl.workspace_rule`) und zieht vorhandene
+Workspaces nach (`hl.dsp.workspace.move`) — gemessen am 2026-12-06 an einem leeren
+Workspace: die Regel wird geschrieben, der Workspace folgt ihr, und ein von Hand
+verschobener Workspace wird beim nächsten `shm apply` zurückgezogen. Ein `hyprctl reload`
+ist dafür **nicht** mehr nötig; er ist nur der Auslöser, an dem Hyprland die Regeln neu
+aufbaut (der Dienst erkennt das am `configreloaded`-Ereignis und setzt sie neu).
 
 ## Versionsnummern (SemVer 2.0.0)
 

@@ -132,6 +132,7 @@ fn event_loop(
                         | Event::MonitorRemoved(_)
                         | Event::FocusedMon(_)
                         | Event::Dpms(_)
+                        | Event::ConfigReloaded
                 );
                 if !relevant {
                     continue;

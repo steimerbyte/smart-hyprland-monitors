@@ -60,12 +60,44 @@ pub struct ClientInfo {
     pub class: String,
 }
 
+/// Ein Workspace, wie ihn Hyprland meldet (`j/workspaces`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkspaceInfo {
+    pub id: i32,
+    #[serde(default)]
+    pub name: String,
+    /// Der Name des Ausgangs, auf dem der Workspace liegt.
+    #[serde(default)]
+    pub monitor: String,
+    #[serde(default)]
+    pub windows: usize,
+}
+
+/// Eine Workspace-Regel, wie sie Hyprland meldet (`j/workspacerules`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkspaceRuleInfo {
+    /// Die Nummer oder der Name des Workspaces, wie er in der Regel steht.
+    #[serde(rename = "workspaceString", default)]
+    pub workspace: String,
+    #[serde(default = "rule_enabled")]
+    pub enabled: bool,
+    /// Der Ausgang, auf den die Regel zeigt — leer, wenn die Regel keinen nennt.
+    #[serde(default)]
+    pub monitor: String,
+}
+
+fn rule_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     MonitorAdded(String),
     MonitorRemoved(String),
     FocusedMon(String),
     Dpms(String),
+    /// Die Config wurde neu geladen — die Workspace-Regeln sind dabei weg.
+    ConfigReloaded,
     Other(String),
 }
 
@@ -125,6 +157,28 @@ impl Ipc {
 
     pub fn clients(&self) -> Result<Vec<ClientInfo>, String> {
         self.json("j/clients")
+    }
+
+    /// Die Workspaces mit ihrem Ausgang (`j/workspaces`).
+    pub fn workspaces(&self) -> Result<Vec<WorkspaceInfo>, String> {
+        self.json("j/workspaces")
+    }
+
+    /// Die Workspace-Regeln (`j/workspacerules`) — was Hyprland gerade kennt.
+    pub fn workspace_rules(&self) -> Result<Vec<WorkspaceRuleInfo>, String> {
+        self.json("j/workspacerules")
+    }
+
+    /// Lua ausfuehren (`eval`) — z. B. `hl.workspace_rule({ … })`.
+    ///
+    /// Hyprland antwortet mit `ok`; ein Lua-Fehler kommt als `error: …` zurueck und
+    /// darf nicht als Erfolg durchgehen.
+    pub fn eval(&self, code: &str) -> Result<String, String> {
+        let reply = self.request(&format!("eval {code}"))?;
+        if reply.trim_start().starts_with("error") {
+            return Err(format!("eval {code}: {}", reply.trim()));
+        }
+        Ok(reply)
     }
 
     /// Namen der Ausgaenge, auf denen mindestens ein Fenster liegt.
@@ -194,6 +248,7 @@ pub fn parse_event(line: &str) -> Event {
         "focusedmon" => Event::FocusedMon(field(0)),
         "focusedmonv2" => Event::FocusedMon(field(0)),
         "dpms" | "dpmsv2" => Event::Dpms(field(0)),
+        "configreloaded" => Event::ConfigReloaded,
         other => Event::Other(other.to_string()),
     }
 }
@@ -233,6 +288,29 @@ mod tests {
     #[test]
     fn parses_dpms_for_future_hyprland_versions() {
         assert_eq!(parse_event("dpms>>DP-5,1"), Event::Dpms("DP-5".into()));
+    }
+
+    #[test]
+    fn parses_the_config_reload_event() {
+        // Nach einem Reload sind die zur Laufzeit geschriebenen Workspace-Regeln weg.
+        assert_eq!(parse_event("configreloaded>>"), Event::ConfigReloaded);
+    }
+
+    #[test]
+    fn reads_the_workspace_and_rule_shapes() {
+        let workspaces = r#"[{"address":"11","id":11,"type":"normal","name":"11",
+            "monitor":"DP-7","monitorID":2,"windows":0,"hasfullscreen":false,
+            "ispersistent":true,"tiledLayout":"dwindle"}]"#;
+        let parsed: Vec<WorkspaceInfo> = serde_json::from_str(workspaces).unwrap();
+        assert_eq!(parsed[0].id, 11);
+        assert_eq!(parsed[0].monitor, "DP-7");
+
+        let rules = r#"[{"workspaceString":"1","enabled":true,"monitor":"HDMI-A-1",
+            "default":true,"persistent":true}]"#;
+        let parsed: Vec<WorkspaceRuleInfo> = serde_json::from_str(rules).unwrap();
+        assert_eq!(parsed[0].workspace, "1");
+        assert_eq!(parsed[0].monitor, "HDMI-A-1");
+        assert!(parsed[0].enabled);
     }
 
     #[test]

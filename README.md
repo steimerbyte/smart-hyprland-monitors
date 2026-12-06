@@ -82,10 +82,17 @@ layout = "docked"          # "docked" | "internal" (nur internes Panel) | "rescu
 policy = "suspend"         # "suspend" | "ignore" | "lock-suspend"
 only_without_external = true
 
+[workspaces]
+main     = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+left     = [11, 12, 13]
+right    = [21, 22, 23]
+internal = [31, 32, 33]
+
 [[output]]
 make = "LG Electronics"
 model = "22EA63"
 serial = "0x01010101"      # optional
+role = "left"              # optional: main | left | right | internal | eigene Rolle
 position = [0, 0]
 transform = 90             # 0 | 90 | 180 | 270 oder "normal" / "flipped-90" …
 scale = 1
@@ -102,9 +109,51 @@ enabled = true
   `model = ""` trifft genau die Ausgänge ohne Modell, also virtuelle.
 - **Eigenschaften:** `enabled`, `mode`, `refresh`, `position`, `scale`, `transform`,
   `vrr`. Ein fehlendes Feld heißt „nicht anfassen".
+- **Rolle:** `role` ordnet den Ausgang einer Rolle zu. Die Zuordnung läuft über die
+  **Identität**, nicht über den Namen — eine Neu-Enumeration (`DP-5` → `DP-7`) ändert
+  die Rolle nicht. Ohne `role` greift die bisherige Logik: die Regel greift nach
+  Identität, die Position kommt aus der Regel.
 - **Unbekannte Felder** werden abgelehnt, mit Dateiname, Regelnummer und der Liste der
   erlaubten Felder.
 - Ein Beispiel liegt in `examples/config.toml` (nicht installiert).
+
+### Rollen und Workspaces
+
+Die Rollen sind `main`, `left`, `right` und `internal` (das interne Panel: `eDP*`,
+`LVDS*`, `DSI*`). Weitere Rollen sind erlaubt.
+
+**Wer bekommt welche Rolle?** In dieser Reihenfolge:
+
+1. Eine Regel mit `role` beansprucht ihre Rolle — nach Identität.
+2. Beanspruchen mehrere Ausgänge dieselbe Rolle, gewinnt der mit der **größten Fläche**;
+   die übrigen rutschen in die **nächste Rolle der Reihe** (`left` → `right` → …), bei
+   Gleichstand entscheidet der Name.
+3. Ohne `role` bekommt `main` der größte **externe** Ausgang (das Panel ist nur dann
+   `main`, wenn es gar keinen externen Ausgang gibt — das Undock), danach nimmt das
+   Panel `internal`, der Rest die Reihe in der Namensreihenfolge.
+
+**Was passiert mit den Workspaces?** Die Workspaces einer Rolle gehören auf den Ausgang
+der Rolle. Der Dienst schreibt die Regel zur Laufzeit (`hl.workspace_rule`) und zieht
+bestehende Workspaces nach (`hl.dsp.workspace.move`). Das passiert **von selbst**, wenn
+sich die Menge der Ausgänge ändert (Stecker, Dock, Re-Enumeration, Deckel) — **kein
+`hyprctl reload`, kein Handgriff**. Geschrieben wird nur, was sich wirklich ändert.
+
+Die Nummerierung kommt aus `[workspaces]`. Fehlt der Abschnitt, gilt dieselbe Vorgabe
+(`main` 1–9, `left` 11–13, `right` 21–23, `internal` 31–33) — ein Bestand läuft damit
+unverändert. Ein Workspace darf nur zu einer Rolle gehören; die Rollen selbst dürfen
+beliebig benannt sein.
+
+**N+1 — ein weiterer Monitor kommt mit.** Ein Ausgang **ohne** passende Regel bekommt
+automatisch eine Rolle (die nächste freie in der Reihe), eine **Position am rechten Rand
+des Verbunds**, den bevorzugten Modus und Scale 1. Er ist damit benutzbar, ohne dass eine
+Zeile Config geändert werden muss. `shm status` kennzeichnet ihn als „automatisch
+platziert".
+
+> Die statischen Regeln in `~/.config/hypr/config/workspaces.lua` (Rolle → Name beim
+> Config-Load) bleiben als **Startzustand** bestehen. Beide müssen zusammenpassen: die
+> gleiche Nummerierung und die gleiche Reihenfolge (`main`, `left`, `right`, `internal`).
+> Weil der Dienst die Zuordnung zur Laufzeit schreibt, gewinnt er gegen einen veralteten
+> Startzustand — ein `hyprctl reload` ist dafür **nicht** mehr nötig.
 
 ## Befehle
 
@@ -164,6 +213,8 @@ Schlüssel englisch, Werte wie in der Textausgabe:
     "name": "DP-5",
     "identity": {"make": "LG Electronics", "model": "22EA63", "serial": "0x01010101"},
     "rule": "make=LG Electronics model=22EA63",
+    "role": "left",
+    "auto": false,
     "current": {"enabled": true, "mode": "1920x1080", "refresh": 60.0,
                 "position": "0x0", "scale": 1.0, "transform": "90", "vrr": false},
     "desired": { "…": "nur im Daemon-Pfad" },
@@ -180,6 +231,11 @@ Feldnamen (`position`, `scale`, …), im direkten Pfad die Meldungen des Plans
 (`position 5,7 -> 0,0`). Ohne Daemon kommen `protocol` (angebotene/gebundene Version) und
 `blocked` (Grund eines gesperrten Plans) dazu; `first_manager` ist dann der in der
 Zustandsdatei vermerkte Wert der letzten Erst-Manager-Prüfung.
+
+`role` ist die Rolle des Ausgangs, `auto` true, wenn der Ausgang **ohne** Regel
+automatisch platziert wurde (N+1). Die Textausgabe nennt dieselben Werte in der
+Spalte `rolle` — automatisch platzierte Ausgänge als „Rolle: left (automatisch
+platziert)".
 
 ### `shm rescue`
 
@@ -254,13 +310,29 @@ Geprüft wird ein Ausgang mit Regel, bevorzugt ohne Fenster. Ohne Regel wird nic
 
 Beobachtet werden die Ereignisse, die Hyprland 0.57.2 tatsächlich schickt:
 `monitoradded`, `monitoraddedv2`, `monitorremoved`, `monitorremovedv2`, `focusedmon`,
-`focusedmonv2`. Ein `dpms`-Event gibt es in dieser Version nicht — DPMS steht nur als
-`dpmsStatus` in `j/monitors`; der Parser nimmt `dpms` trotzdem an. Bei jedem Ereignis wird
-der Ist-Zustand neu gelesen und nur angewendet, wenn sich eine Regel vom Ist-Zustand
-unterscheidet.
+`focusedmonv2`, `configreloaded`. Ein `dpms`-Event gibt es in dieser Version nicht — DPMS
+steht nur als `dpmsStatus` in `j/monitors`; der Parser nimmt `dpms` trotzdem an. Bei jedem
+Ereignis wird der Ist-Zustand neu gelesen und nur angewendet, wenn sich eine Regel vom
+Ist-Zustand unterscheidet.
+
+`configreloaded` ist wichtig für die Workspace-Zuordnung: ein Reload baut die
+Workspace-Regeln neu auf — die zur Laufzeit geschriebenen sind dabei weg und werden
+unmittelbar wieder gesetzt.
 
 ## Dynamische Regeln
 
+- **D1 „Rollen folgen den Ausgängen":** Bei jeder Änderung der Ausgangsmenge (Stecker,
+  Dock, Re-Enumeration, Deckel) wird die Zuordnung Rolle → Ausgang neu berechnet — über
+  die **Identität**, nicht über den Namen. Die Workspaces der Rolle werden zur Laufzeit
+  auf den Ausgang der Rolle geschrieben (`hl.workspace_rule`) und vorhandene Workspaces
+  werden nachgezogen (`hl.dsp.workspace.move`). **Kein `hyprctl reload`, kein Handgriff.**
+  Geschrieben wird nur, was sich wirklich ändert: eine Regel, deren Monitor vom Ziel
+  abweicht, und ein Workspace, der auf einem anderen Ausgang liegt. Ein Workspace, den
+  Hyprland beim Reload der Config verliert, wird beim nächsten Abgleich neu angelegt.
+- **N+1 „Ein weiterer Monitor kommt mit":** Ein Ausgang ohne passende Regel bekommt
+  automatisch eine Rolle, eine Position am rechten Rand des Verbunds, den bevorzugten
+  Modus und Scale 1 — ohne eine Zeile Config. `shm status` kennzeichnet ihn als
+  „automatisch platziert".
 - **B1 „Letztes Anzeigegerät bleibt an":** Ist das interne Panel (`eDP*`, `LVDS*`, `DSI*`) das
   einzige angeschlossene Anzeigegerät **mit Regel**, wird `enabled = false` für dieses Panel
   ignoriert — es wird aktiviert. Bei **geschlossenem Deckel** greift B1 nicht: der Deckel hat

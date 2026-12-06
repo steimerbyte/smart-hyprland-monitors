@@ -13,6 +13,7 @@ use shm_dbus as dbus;
 use crate::config::{self, Config, Rule, Transform};
 use crate::engine;
 use crate::hypr::{Ipc, MonitorInfo};
+use crate::roles::{self, RolePlan};
 use crate::state::StateFile;
 use crate::wlr::{Client, HeadChange, HeadView, ModeSel};
 
@@ -79,6 +80,10 @@ impl Service {
             inner.effective,
             lid_closed,
         )?;
+        // Die Workspace-Zuordnung haengt nicht am Anwenden der Ausgangseigenschaften:
+        // sie wird auch dann durchgesetzt, wenn der Plan gesperrt ist oder Hyprland
+        // keine Bestaetigung schickt.
+        self.sync_workspaces(inner, &done.plan.roles)?;
         if let Some(reason) = &done.plan.blocked {
             return Err(format!("Plan nicht angewendet — {reason}"));
         }
@@ -104,6 +109,32 @@ impl Service {
         }
         self.restore_if_all_off(inner, lid_closed)?;
         Ok(applied)
+    }
+
+    /// Die Workspace-Zuordnung zur Laufzeit durchsetzen (D1).
+    ///
+    /// Geschrieben wird nur, was sich aendert: eine Regel, deren Monitor vom Ziel
+    /// abweicht, und ein Workspace, der auf einem anderen Ausgang liegt. Sonst wird
+    /// nichts angefasst — kein Reload, keine Bewegung ohne Grund.
+    ///
+    /// Die Zuordnung haengt an der Rollenvergabe, die ueber die Identitaet laeuft: eine
+    /// Neu-Enumeration (DP-5 -> DP-7) aendert deshalb nur den Zielausgang, nicht die
+    /// Rolle.
+    fn sync_workspaces(&self, inner: &mut Inner, roles: &RolePlan) -> Result<(), String> {
+        if inner.config.arrange.rescue() {
+            // Im Rettungsmodus geht es um das Bild, nicht um die Workspaces.
+            return Ok(());
+        }
+        let targets = roles::workspace_targets(&inner.config, roles);
+        let report = roles::sync_workspaces(&self.ipc, &targets)?;
+        if report.changed() {
+            eprintln!(
+                "shmd: Workspace-Zuordnung: {} Regeln geschrieben, {} Workspaces verschoben",
+                report.written.len(),
+                report.moved.len()
+            );
+        }
+        Ok(())
     }
 
     /// Deckelzustand aus logind. Nicht lesbar (kein logind, z. B. im E2E) heisst „offen":

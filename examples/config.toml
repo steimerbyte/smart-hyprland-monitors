@@ -11,11 +11,24 @@
 #              nebeneinander ab 0,0. `shm rescue` schreibt diesen Wert selbst.
 layout = "docked"
 
+# Welche Workspaces zu welcher Rolle gehören. Der Dienst schreibt die Zuordnung zur
+# Laufzeit auf den Ausgang der Rolle — ein `hyprctl reload` ist dafür nicht nötig.
+# Ohne diesen Abschnitt gilt dieselbe Nummerierung (1..9 / 11..13 / 21..23 / 31..33).
+# Weitere Rollen sind erlaubt; sie kommen in der Reihe nach main, left, right.
+[workspaces]
+main     = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+left     = [11, 12, 13]
+right    = [21, 22, 23]
+internal = [31, 32, 33]
+
 [[output]]
-# Links aussen, hochkant.
+# Links aussen, hochkant. `role` ordnet den Ausgang einer Rolle zu — die Zuordnung
+# läuft über make/model/serial, nicht über den Namen: nach einer Neu-Enumeration
+# (DP-5 -> DP-7) bleibt die Rolle erhalten.
 make = "LG Electronics"
 model = "22EA63"
 serial = "0x01010101"
+role = "left"
 position = [0, 0]
 transform = 90
 mode = "preferred"
@@ -25,6 +38,7 @@ mode = "preferred"
 make = "Microstep"
 model = "MSI MAG321CQR"
 serial = "KA3H028500188"
+role = "main"
 position = [1080, 0]
 mode = "preferred"
 
@@ -32,6 +46,7 @@ mode = "preferred"
 # Rechts aussen, hochkant, gegenläufig gedreht.
 make = "LG Electronics"
 model = "LG FULL HD"
+role = "right"
 position = [3640, 0]
 transform = 270
 mode = "preferred"
@@ -43,9 +58,14 @@ mode = "preferred"
 # bei geschlossenem Deckel nicht wieder ein.
 make = "AU Optronics"
 model = "0x229E"
+role = "internal"
 position = [4720, 0]
 scale = 1
 mode = "preferred"
+
+# Ein Ausgang OHNE Regel kommt von allein mit: er bekommt die nächste freie Rolle,
+# eine Position am rechten Rand des Verbunds, den bevorzugten Modus und Scale 1.
+# `shm status` kennzeichnet ihn als "automatisch platziert".
 
 # Virtuelle Ausgänge melden leere make/model/serial. `model = ""` trifft genau sie:
 #

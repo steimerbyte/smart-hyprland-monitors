@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use crate::config::{Config, Rule, Transform};
 use crate::engine::{self, Outcome, Reconcile};
 use crate::hypr::Ipc;
+use crate::roles::{self, Candidate, RolePlan};
 use crate::state::StateFile;
 use crate::wlr::Client;
 
@@ -180,16 +181,66 @@ fn selfcheck(
 fn print_plan(reconcile: &Reconcile) {
     for entry in &reconcile.plan.entries {
         let rule = entry.rule.as_deref().unwrap_or("(keine Regel)");
+        let role = role_note(entry.role.as_deref(), entry.auto);
         if entry.unmet.is_empty() {
-            println!("  {:<12} passt        Regel: {rule}", entry.head);
+            println!("  {:<12} passt        Regel: {rule} — {role}", entry.head);
         } else {
             println!(
-                "  {:<12} aendern       Regel: {rule} — {}",
+                "  {:<12} aendern       Regel: {rule} — {role} — {}",
                 entry.head,
                 entry.unmet.join("; ")
             );
         }
     }
+}
+
+/// Die Rolle in der Statusausgabe — automatisch platzierte Ausgaenge sind gekennzeichnet.
+fn role_note(role: Option<&str>, auto: bool) -> String {
+    match role {
+        Some(role) if auto => format!("Rolle: {role} (automatisch platziert)"),
+        Some(role) => format!("Rolle: {role}"),
+        None => "Rolle: -".to_string(),
+    }
+}
+
+/// Die Rollenvergabe aus den Ausgaengen des Daemons.
+///
+/// Der Daemon rechnet sie genauso: Identitaet (make/model/serial) und Flaeche. Die
+/// Groesse kommt aus dem gemeldeten Modus ("1920x1080").
+fn roles_from_outputs(config: &Config, outputs: &[shm_dbus::Output]) -> RolePlan {
+    let candidates: Vec<Candidate> = outputs
+        .iter()
+        .map(|output| {
+            let (width, height) = match output.current.mode.split_once('x') {
+                Some((w, h)) => (
+                    w.trim().parse().unwrap_or(0),
+                    h.trim().parse().unwrap_or(0),
+                ),
+                None => (0, 0),
+            };
+            Candidate {
+                name: output.name.clone(),
+                make: output.make.clone(),
+                model: output.model.clone(),
+                serial: output.serial.clone(),
+                width,
+                height,
+            }
+        })
+        .collect();
+    roles::assign(config, &candidates)
+}
+
+/// Ist der Ausgang automatisch platziert? Ohne passende Regel ist er es (N+1).
+fn is_auto(config: &Config, output: &shm_dbus::Output) -> bool {
+    config
+        .rule_for(&crate::config::HeadId {
+            name: output.name.clone(),
+            make: output.make.clone(),
+            model: output.model.clone(),
+            serial: output.serial.clone(),
+        })
+        .is_none()
 }
 
 fn print_outcome(outcome: &Outcome) -> Result<(), String> {
@@ -235,9 +286,10 @@ fn patch_from_rule(rule: &Rule) -> shm_dbus::OutputPatch {
     }
 }
 
-fn status_via_daemon(client: &shm_dbus::Client) -> Result<i32, String> {
+fn status_via_daemon(client: &shm_dbus::Client, config: Option<&Config>) -> Result<i32, String> {
     let status = client.status().map_err(|e| format!("shmd: {e}"))?;
     let outputs = client.list_outputs().map_err(|e| format!("shmd: {e}"))?;
+    let roles = config.map(|c| roles_from_outputs(c, &outputs));
     println!(
         "shmd {} — {}",
         status.version,
@@ -248,19 +300,27 @@ fn status_via_daemon(client: &shm_dbus::Client) -> Result<i32, String> {
         }
     );
     println!(
-        "{:<10} {:<11} {:>7} {:<11} {:>5} {:<12} abweichung",
-        "ausgang", "modus", "refresh", "position", "scale", "transform"
+        "{:<10} {:<11} {:>7} {:<11} {:>5} {:<12} {:<10} abweichung",
+        "ausgang", "modus", "refresh", "position", "scale", "transform", "rolle"
     );
     for output in &outputs {
         let diff = daemon_diff(output);
+        let role = match &roles {
+            Some(roles) => role_note(
+                roles.role_of(&output.name),
+                config.map(|c| is_auto(c, output)).unwrap_or(false),
+            ),
+            None => "Rolle: -".to_string(),
+        };
         println!(
-            "{:<10} {:<11} {:>7.3} {:<11} {:>5.2} {:<12} {}",
+            "{:<10} {:<11} {:>7.3} {:<11} {:>5.2} {:<12} {:<10} {}",
             output.name,
             output.current.mode,
             output.current.refresh,
             output.current.position,
             output.current.scale,
             output.current.transform,
+            role,
             if diff.is_empty() {
                 "–".to_string()
             } else {
@@ -318,6 +378,7 @@ fn daemon_status_json(
     path: &std::path::Path,
     suspects: &[String],
 ) -> serde_json::Value {
+    let roles = config.map(|c| roles_from_outputs(c, outputs));
     let outputs: Vec<serde_json::Value> = outputs
         .iter()
         .map(|output| {
@@ -338,6 +399,8 @@ fn daemon_status_json(
                     "serial": output.serial,
                 },
                 "rule": rule,
+                "role": roles.as_ref().and_then(|r| r.role_of(&output.name)),
+                "auto": config.map(|c| is_auto(c, output)).unwrap_or(false),
                 "current": {
                     "enabled": output.current.enabled,
                     "mode": output.current.mode,
@@ -396,6 +459,8 @@ fn direct_status_json(
                     "serial": head.serial,
                 },
                 "rule": entry.and_then(|e| e.rule.clone()),
+                "role": entry.and_then(|e| e.role.clone()),
+                "auto": entry.map(|e| e.auto).unwrap_or(false),
                 "current": {
                     "enabled": current.map(|m| !m.disabled).unwrap_or(false),
                     "mode": current.map(|m| format!("{}x{}", m.width, m.height)),
@@ -448,7 +513,8 @@ fn status(args: &Args) -> Result<i32, String> {
             ))?;
             return Ok(0);
         }
-        return status_via_daemon(&client);
+        let config = load_config(args).ok();
+        return status_via_daemon(&client, config.as_ref());
     }
     let config = load_config(args)?;
     let ipc = Ipc::new()?;
@@ -481,6 +547,10 @@ fn status(args: &Args) -> Result<i32, String> {
         let current = monitors.iter().find(|m| m.name == head.name);
         let entry = plan.entries.iter().find(|e| e.head == head.name);
         let rule = entry.and_then(|e| e.rule.as_deref()).unwrap_or("(keine Regel)");
+        let role = role_note(
+            entry.and_then(|e| e.role.as_deref()),
+            entry.map(|e| e.auto).unwrap_or(false),
+        );
         let identity = if head.make.is_empty() && head.model.is_empty() {
             format!("name={}", head.name)
         } else {
@@ -493,7 +563,7 @@ fn status(args: &Args) -> Result<i32, String> {
         };
         match current {
             Some(m) => println!(
-                "  {:<12} {}x{}@{:.3}Hz pos {},{} scale {} transform {} vrr {} — {identity} — Regel: {rule}",
+                "  {:<12} {}x{}@{:.3}Hz pos {},{} scale {} transform {} vrr {} — {identity} — Regel: {rule} — {role}",
                 head.name,
                 m.width,
                 m.height,
@@ -504,7 +574,10 @@ fn status(args: &Args) -> Result<i32, String> {
                 engine::transform_name(m.transform),
                 if m.vrr { "an" } else { "aus" }
             ),
-            None => println!("  {:<12} ausgeschaltet — {identity} — Regel: {rule}", head.name),
+            None => println!(
+                "  {:<12} ausgeschaltet — {identity} — Regel: {rule} — {role}",
+                head.name
+            ),
         }
     }
     println!("Geplant:");
@@ -596,6 +669,26 @@ fn apply(args: &Args) -> Result<i32, String> {
     };
     println!("Regeln gegen Ist-Zustand:");
     print_plan(&reconcile);
+    // Die Workspace-Zuordnung gehoert zum Anwenden: sie wird nur geschrieben, wenn sie
+    // sich aendert. Sie haengt nicht am Anwenden der Ausgangseigenschaften.
+    if !config.arrange.rescue() {
+        let targets = roles::workspace_targets(&config, &reconcile.plan.roles);
+        match roles::sync_workspaces(&ipc, &targets) {
+            Ok(report) => {
+                if report.changed() {
+                    println!(
+                        "Workspace-Zuordnung: {} Regeln geschrieben, {} Workspaces verschoben",
+                        report.written.len(),
+                        report.moved.len()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("shm: Workspace-Zuordnung: {e}");
+                return Ok(1);
+            }
+        }
+    }
     if let Some(reason) = &reconcile.plan.blocked {
         eprintln!("shm: Plan nicht angewendet — {reason}");
         return Ok(1);
@@ -1042,16 +1135,26 @@ fn explain(args: &Args) -> Result<i32, String> {
             known.join(", ")
         ));
     };
-    let external_active = ipc
-        .monitors()?
+    let monitors = ipc.monitors()?;
+    let external_active = monitors
         .iter()
         .any(|m| !m.disabled && !engine::is_internal(&m.name));
     let explanation = engine::explain(&config, head, external_active);
+    let roles = roles::assign(&config, &engine::candidates(&heads, &monitors));
 
     println!(
         "Ausgang {} — intern: {}",
         explanation.head,
         if explanation.internal { "ja" } else { "nein" }
+    );
+    println!(
+        "Rolle: {}{}",
+        roles.role_of(name).unwrap_or("—"),
+        if roles.is_auto(name) {
+            " (automatisch platziert)"
+        } else {
+            ""
+        }
     );
     match &explanation.rule {
         Some((number, identity)) => {

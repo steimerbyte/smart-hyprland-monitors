@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::config::{Config, HeadId, ModeSpec, Rule, Transform, parse_mode};
 use crate::hypr::{Ipc, MonitorInfo};
+use crate::roles::{self, Candidate, RolePlan};
 use crate::state::{OutputState, StateFile, Undo, now_secs};
 use crate::wlr::{self, Client, HeadBase, HeadChange, HeadView, ModeSel, Status};
 
@@ -117,6 +118,10 @@ pub fn unmet(change: &HeadChange, head: &HeadView, current: Option<&MonitorInfo>
 pub struct PlanEntry {
     pub head: String,
     pub rule: Option<String>,
+    /// Die Rolle des Ausgangs — `None`, wenn der Ausgang keine Rolle bekommen hat.
+    pub role: Option<String>,
+    /// Der Ausgang hat keine Regel: er wurde automatisch platziert (N+1).
+    pub auto: bool,
     pub change: HeadChange,
     pub unmet: Vec<String>,
 }
@@ -126,6 +131,9 @@ pub struct Plan {
     pub entries: Vec<PlanEntry>,
     /// B2: Grund, warum der Plan nicht angewendet werden darf. `None` heisst anwendbar.
     pub blocked: Option<String>,
+    /// Die Rollenvergabe (D1) — sie wird bei jeder Aenderung der Ausgangsmenge neu
+    /// berechnet und ueberlebt eine Neu-Enumeration.
+    pub roles: RolePlan,
 }
 
 impl Plan {
@@ -204,14 +212,91 @@ fn stays_active(entry: &PlanEntry, monitors: &[MonitorInfo], lid_closed: bool) -
     }
 }
 
+/// Die Ausgaenge fuer die Rollenvergabe: Identitaet und Flaeche.
+pub fn candidates(heads: &[HeadView], monitors: &[MonitorInfo]) -> Vec<Candidate> {
+    heads
+        .iter()
+        .map(|head| {
+            let current = monitors.iter().find(|m| m.name == head.name);
+            let (width, height) = current
+                .map(|m| (m.width, m.height))
+                .or_else(|| {
+                    head.current_mode
+                        .as_ref()
+                        .map(|mode| (mode.width, mode.height))
+                })
+                .unwrap_or((0, 0));
+            Candidate {
+                name: head.name.clone(),
+                make: head.make.clone(),
+                model: head.model.clone(),
+                serial: head.serial.clone(),
+                width,
+                height,
+            }
+        })
+        .collect()
+}
+
+/// Die logische Groesse eines Ausgangs: gedreht und durch die Scale geteilt.
+fn logical_size(head: &HeadView, current: Option<&MonitorInfo>) -> (i32, i32) {
+    let (width, height, scale, transform) = match current {
+        Some(m) => (m.width, m.height, m.scale, m.transform),
+        None => (
+            head.current_mode.as_ref().map(|m| m.width).unwrap_or(0),
+            head.current_mode.as_ref().map(|m| m.height).unwrap_or(0),
+            head.scale,
+            head.transform,
+        ),
+    };
+    let (width, height) = transformed((width, height), transform);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    (
+        (f64::from(width) / scale).round() as i32,
+        (f64::from(height) / scale).round() as i32,
+    )
+}
+
+/// Die native Groesse eines Ausgangs: bevorzugter Modus, Scale 1.
+fn native_size(head: &HeadView) -> (i32, i32) {
+    let mode = head
+        .modes
+        .iter()
+        .find(|m| m.preferred)
+        .or(head.current_mode.as_ref());
+    let (width, height) = mode.map(|m| (m.width, m.height)).unwrap_or((0, 0));
+    transformed((width, height), head.transform)
+}
+
+/// Der rechte Rand des Verbunds: die Position, an der ein weiterer Ausgang ansetzt.
+///
+/// `rects` sind (x, y, breite, hoehe) in logischen Pixeln. Ohne Rechteck steht der neue
+/// Ausgang bei 0,0.
+fn right_edge(rects: &[(i32, i32, i32, i32)]) -> (i32, i32) {
+    let mut edge: Option<(i32, i32)> = None;
+    for (x, y, width, _) in rects {
+        let right = x + width;
+        match edge {
+            Some((best, _)) if best >= right => {}
+            _ => edge = Some((right, *y)),
+        }
+    }
+    edge.unwrap_or((0, 0))
+}
+
 /// Eintraege aus den Regeln — der Normalfall.
+///
+/// Ausgaenge **ohne** Regel bekommen automatisch eine Rolle, eine Position am rechten
+/// Rand des Verbunds, den bevorzugten Modus und Scale 1 (N+1) — ohne dass eine Zeile
+/// Config geaendert werden muss.
 fn rule_entries(
     config: &Config,
     heads: &[HeadView],
     monitors: &[MonitorInfo],
     lid_closed: bool,
+    roles: &RolePlan,
 ) -> Vec<PlanEntry> {
-    let mut entries = Vec::new();
+    let mut entries: Vec<PlanEntry> = Vec::new();
     let internal_only = config.arrange.internal();
     let (shift_x, shift_y) = layout_shift(config, heads);
     // B1: das interne Panel ist das einzige angeschlossene Anzeigegeraet mit Regel.
@@ -220,14 +305,10 @@ fn rule_entries(
         .filter(|h| config.rule_for(&h.head_id()).is_some())
         .collect();
     let panel_alone = ruled.len() == 1 && is_internal(&ruled[0].name);
+    // Die Rechtecke der Ausgaenge mit Regel — daran lehnt sich ein automatischer an.
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
     for head in heads {
         let Some(rule) = config.rule_for(&head.head_id()) else {
-            entries.push(PlanEntry {
-                head: head.name.clone(),
-                rule: None,
-                change: HeadChange::default(),
-                unmet: Vec::new(),
-            });
             continue;
         };
         let current = monitors.iter().find(|m| m.name == head.name);
@@ -255,14 +336,64 @@ fn rule_entries(
             }
             Err(e) => (HeadChange::default(), vec![format!("Regel ungueltig: {e}")]),
         };
+        let (width, height) = logical_size(head, current);
+        let (x, y) = change
+            .position
+            .or_else(|| current.map(|m| (m.x, m.y)))
+            .unwrap_or((head.position.0, head.position.1));
+        rects.push((x, y, width, height));
         entries.push(PlanEntry {
             head: head.name.clone(),
             rule: Some(rule.identity()),
+            role: roles.role_of(&head.name).map(str::to_string),
+            auto: false,
             change,
             unmet,
         });
     }
-    entries
+
+    // N+1: die Ausgaenge ohne Regel — automatisch platziert.
+    let mut automatic: Vec<&HeadView> = heads
+        .iter()
+        .filter(|h| config.rule_for(&h.head_id()).is_none())
+        .collect();
+    automatic.sort_by(|a, b| a.name.cmp(&b.name));
+    for head in automatic {
+        let current = monitors.iter().find(|m| m.name == head.name);
+        let (x, y) = right_edge(&rects);
+        let change = HeadChange {
+            // Der Ausgang wird nicht eingeschaltet — der Deckelpfad und der Benutzer
+            // entscheiden das, nicht die Rollenvergabe.
+            enabled: None,
+            // Ohne gemeldete Modi gibt es nichts zu setzen (und `preferred` waere eine
+            // Endlosschleife: der Sollwert 0x0 kaeme nie zustande).
+            mode: (!head.modes.is_empty()).then_some(ModeSel::Preferred),
+            position: Some((x, y)),
+            scale: Some(1.0),
+            transform: None,
+            vrr: None,
+        };
+        let (width, height) = native_size(head);
+        rects.push((x, y, width, height));
+        let unmet = unmet(&change, head, current);
+        entries.push(PlanEntry {
+            head: head.name.clone(),
+            rule: None,
+            role: roles.role_of(&head.name).map(str::to_string),
+            auto: true,
+            change,
+            unmet,
+        });
+    }
+
+    // Die Eintraege in der Reihenfolge der Heads — so liest man sie.
+    let mut ordered = Vec::with_capacity(heads.len());
+    for head in heads {
+        if let Some(index) = entries.iter().position(|e| e.head == head.name) {
+            ordered.push(entries.remove(index));
+        }
+    }
+    ordered
 }
 
 /// R1: Transform dreht die Flaeche — 90 und 270 (auch gespiegelt) tauschen Breite und Hoehe.
@@ -337,12 +468,16 @@ fn rescue_entries(heads: &[HeadView], monitors: &[MonitorInfo]) -> Vec<PlanEntry
                 Some(change) => PlanEntry {
                     head: head.name.clone(),
                     rule: Some("arrange.layout = \"rescue\"".to_string()),
+                    role: None,
+                    auto: false,
                     change: change.clone(),
                     unmet: unmet(change, head, current),
                 },
                 None => PlanEntry {
                     head: head.name.clone(),
                     rule: None,
+                    role: None,
+                    auto: false,
                     change: HeadChange::default(),
                     unmet: Vec::new(),
                 },
@@ -501,10 +636,13 @@ pub fn plan(
     monitors: &[MonitorInfo],
     lid_closed: bool,
 ) -> Plan {
+    // Die Rollenvergabe wird bei jedem Plan berechnet — sie haengt nur an der
+    // Ausgangsmenge und an der Identitaet, nicht am Namen.
+    let roles = roles::assign(config, &candidates(heads, monitors));
     let mut entries = if config.arrange.rescue() {
         rescue_entries(heads, monitors)
     } else {
-        rule_entries(config, heads, monitors, lid_closed)
+        rule_entries(config, heads, monitors, lid_closed, &roles)
     };
 
     // B2: ein Plan, der keinen Ausgang aktiv laesst, wird nicht angewendet.
@@ -525,7 +663,11 @@ pub fn plan(
             entry.unmet.push(reason.clone());
         }
     }
-    Plan { entries, blocked }
+    Plan {
+        entries,
+        blocked,
+        roles,
+    }
 }
 
 /// Aktuelle Werte fuer die Konfiguration: IPC ist massgeblich, das Protokoll der Fallback.
@@ -1443,6 +1585,68 @@ position = [4720, 0]
         assert!(!plan.needs_apply());
         assert_eq!(plan.entries[0].rule, None);
         assert!(plan.changes().is_empty());
+    }
+
+    #[test]
+    fn an_output_without_a_rule_is_placed_at_the_right_edge() {
+        // N+1: ein vierter Monitor kommt mit — ohne eine Zeile Config.
+        let config = Config::parse(
+            "[[output]]\nmake = \"LG Electronics\"\nmodel = \"22EA63\"\nposition = [0, 0]\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let mut extra = head("DP-9");
+        extra.make = "Dell".into();
+        extra.model = "U2720Q".into();
+        extra.serial = "X1".into();
+        let heads = vec![head("DP-5"), extra];
+        let monitors = vec![monitor("DP-5", 0, 0), monitor("DP-9", 0, 0)];
+        let plan = plan(&config, &heads, &monitors, false);
+        let auto = plan.entries.iter().find(|e| e.head == "DP-9").unwrap();
+        assert!(auto.auto, "ohne Regel = automatisch platziert");
+        assert_eq!(auto.rule, None);
+        // DP-5 steht bei 0,0 und ist 90 Grad gedreht: 1920x1080 -> 1080 logisch.
+        assert_eq!(auto.change.position, Some((1080, 0)), "{:?}", auto.change);
+        assert_eq!(auto.change.scale, Some(1.0));
+        assert!(matches!(auto.change.mode, Some(ModeSel::Preferred)));
+        assert_eq!(plan.roles.role_of("DP-9"), Some("left"));
+        assert!(plan.roles.is_auto("DP-9"));
+    }
+
+    #[test]
+    fn an_output_without_a_rule_needs_no_change_when_it_already_sits_there() {
+        // Kein Handeln ohne Aenderung: der Ausgang steht schon so, wie er soll.
+        let config = Config::parse(
+            "[[output]]\nmake = \"LG Electronics\"\nmodel = \"22EA63\"\nposition = [0, 0]\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let mut extra = head("DP-9");
+        extra.make = "Dell".into();
+        extra.model = "U2720Q".into();
+        extra.serial = "X1".into();
+        extra.transform = 0;
+        let heads = vec![head("DP-5"), extra];
+        let mut current = monitor("DP-9", 1080, 0);
+        current.transform = 0;
+        let monitors = vec![monitor("DP-5", 0, 0), current];
+        let plan = plan(&config, &heads, &monitors, false);
+        let auto = plan.entries.iter().find(|e| e.head == "DP-9").unwrap();
+        assert!(auto.unmet.is_empty(), "{:?}", auto.unmet);
+        assert!(!plan.needs_apply());
+    }
+
+    #[test]
+    fn the_role_of_an_output_survives_a_rename() {
+        // DP-5 wurde zu DP-7 — die Rolle kommt aus der Identitaet, nicht aus dem Namen.
+        let config = Config::parse(
+            "[[output]]\nmake = \"LG Electronics\"\nmodel = \"22EA63\"\nrole = \"left\"\n",
+            Path::new("/tmp/t.toml"),
+        )
+        .unwrap();
+        let plan = plan(&config, &[head("DP-7")], &[monitor("DP-7", 0, 0)], false);
+        assert_eq!(plan.roles.role_of("DP-7"), Some("left"));
+        assert_eq!(plan.roles.output_of("left"), Some("DP-7"));
     }
 
     #[test]

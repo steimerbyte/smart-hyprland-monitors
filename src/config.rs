@@ -9,11 +9,12 @@
 //! Ein fehlendes Feld heisst "nicht anfassen". Unbekannte Felder werden abgelehnt.
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Felder, die eine Regel enthalten darf — fuer Fehlermeldungen.
 pub const RULE_FIELDS: &str =
-    "name, make, model, serial, enabled, mode, refresh, position, scale, transform, vrr";
+    "name, make, model, serial, role, enabled, mode, refresh, position, scale, transform, vrr";
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +25,79 @@ pub struct Config {
     pub lid: LidSection,
     #[serde(default)]
     pub arrange: ArrangeSection,
+    #[serde(default)]
+    pub workspaces: WorkspacesSection,
+}
+
+/// `[workspaces]` — welche Workspaces zu welcher Rolle gehoeren.
+///
+/// ```toml
+/// [workspaces]
+/// main     = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+/// left     = [11, 12, 13]
+/// right    = [21, 22, 23]
+/// internal = [31, 32, 33]
+/// ```
+///
+/// Fehlt der Abschnitt, gilt dieselbe Nummerierung — damit laeuft ein Bestand ohne
+/// Aenderung. Weitere Rollen sind erlaubt; sie kommen in der Reihenfolge des
+/// Abschnitts (alphabetisch) in die Reihe nach `main`, `left`, `right`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct WorkspacesSection {
+    #[serde(flatten)]
+    pub roles: BTreeMap<String, Vec<i32>>,
+}
+
+impl WorkspacesSection {
+    /// Die Vorgabe, wenn der Abschnitt fehlt.
+    pub fn default_roles() -> BTreeMap<String, Vec<i32>> {
+        BTreeMap::from([
+            ("main".to_string(), (1..=9).collect()),
+            ("left".to_string(), vec![11, 12, 13]),
+            ("right".to_string(), vec![21, 22, 23]),
+            ("internal".to_string(), vec![31, 32, 33]),
+        ])
+    }
+
+    /// Rolle -> Workspaces. Ohne Abschnitt gilt die Vorgabe.
+    pub fn map(&self) -> BTreeMap<String, Vec<i32>> {
+        if self.roles.is_empty() {
+            Self::default_roles()
+        } else {
+            self.roles.clone()
+        }
+    }
+
+    /// Die Workspaces einer Rolle.
+    pub fn of(&self, role: &str) -> Vec<i32> {
+        self.map().get(role).cloned().unwrap_or_default()
+    }
+
+    /// Alle Rollen, die Workspaces tragen — alphabetisch, damit die Vergabe
+    /// deterministisch bleibt.
+    pub fn roles(&self) -> Vec<String> {
+        self.map().keys().cloned().collect()
+    }
+
+    /// Die Nummern muessen positiv sein und darf keine Rolle doppelt beanspruchen.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen: BTreeMap<i32, &str> = BTreeMap::new();
+        for (role, numbers) in &self.roles {
+            for number in numbers {
+                if *number <= 0 {
+                    return Err(format!(
+                        "workspaces.{role}: {number} ist keine positive Nummer"
+                    ));
+                }
+                if let Some(other) = seen.insert(*number, role) {
+                    return Err(format!(
+                        "workspaces: der Workspace {number} steht bei \"{other}\" und bei \"{role}\""
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `[arrange]` — welches Layout gilt.
@@ -91,6 +165,12 @@ pub struct Rule {
     pub make: Option<String>,
     pub model: Option<String>,
     pub serial: Option<String>,
+    /// Die Rolle des Ausgangs (`main`, `left`, `right`, `internal`).
+    ///
+    /// Die Rolle wird **ueber die Identitaet** vergeben, nicht ueber den Namen: so
+    /// ueberlebt sie eine Neu-Enumeration (DP-5 -> DP-7). Ohne `role` gilt die bisherige
+    /// Logik — die Regel greift nach Identitaet, die Position kommt aus der Regel.
+    pub role: Option<String>,
     // Eigenschaften — fehlend heisst "nicht anfassen"
     pub enabled: Option<bool>,
     pub mode: Option<String>,
@@ -154,6 +234,14 @@ impl Transform {
             },
         }
     }
+}
+
+/// Eine Rolle ist ein kurzes Wort — sie steht in Lua-Quelltext und in der Statusausgabe.
+pub fn valid_role(role: &str) -> bool {
+    !role.is_empty()
+        && role
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 pub fn parse_mode(s: &str) -> Result<ModeSpec, String> {
@@ -228,6 +316,13 @@ impl Rule {
 
     /// Nur die Eigenschaften — fuer `shm set`, das den Ausgang ueber den Namen waehlt.
     pub fn validate_properties(&self) -> Result<(), String> {
+        if let Some(role) = &self.role
+            && !valid_role(role)
+        {
+            return Err(format!(
+                "role {role:?}: erlaubt sind Buchstaben, Ziffern, `-` und `_`"
+            ));
+        }
         if self.refresh.is_some() && self.mode.is_none() {
             return Err("refresh ohne mode: erst mode setzen".to_string());
         }
@@ -301,6 +396,10 @@ impl Config {
             .map_err(|e| format!("Config {}: {e}", path.display()))?;
         config
             .arrange
+            .validate()
+            .map_err(|e| format!("Config {}: {e}", path.display()))?;
+        config
+            .workspaces
             .validate()
             .map_err(|e| format!("Config {}: {e}", path.display()))?;
         Ok(config)
@@ -431,6 +530,60 @@ modus = "1920x1080"
     fn unknown_top_level_field_is_rejected() {
         let err = parse("ausgang = 1\n").unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn a_rule_can_carry_a_role() {
+        let config = parse(
+            r#"
+[[output]]
+make = "LG Electronics"
+model = "22EA63"
+role = "left"
+"#,
+        )
+        .unwrap();
+        let rule = config
+            .rule_for(&head("DP-7", "LG Electronics", "22EA63", "0x01010101"))
+            .expect("Regel muss greifen");
+        assert_eq!(rule.role.as_deref(), Some("left"));
+    }
+
+    #[test]
+    fn a_role_must_be_a_short_word() {
+        let err = parse("[[output]]\nmake = \"X\"\nrole = \"links aussen\"\n").unwrap_err();
+        assert!(err.contains("role"), "{err}");
+    }
+
+    #[test]
+    fn the_workspace_section_is_read() {
+        let config = parse(
+            r#"
+[workspaces]
+main = [1, 2, 3]
+left = [11, 12, 13]
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.workspaces.of("main"), vec![1, 2, 3]);
+        assert_eq!(config.workspaces.of("left"), vec![11, 12, 13]);
+        assert!(config.workspaces.of("right").is_empty());
+        assert_eq!(config.workspaces.roles(), vec!["left", "main"]);
+    }
+
+    #[test]
+    fn without_the_workspace_section_the_numbering_is_the_preset() {
+        let config = parse("[[output]]\nmake = \"X\"\n").unwrap();
+        assert_eq!(config.workspaces.of("main"), (1..=9).collect::<Vec<i32>>());
+        assert_eq!(config.workspaces.of("left"), vec![11, 12, 13]);
+        assert_eq!(config.workspaces.of("right"), vec![21, 22, 23]);
+        assert_eq!(config.workspaces.of("internal"), vec![31, 32, 33]);
+    }
+
+    #[test]
+    fn a_workspace_number_must_be_positive() {
+        let err = parse("[workspaces]\nmain = [0]\n").unwrap_err();
+        assert!(err.contains("positive"), "{err}");
     }
 
     #[test]

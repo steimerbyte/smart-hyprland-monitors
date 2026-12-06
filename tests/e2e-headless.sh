@@ -97,13 +97,30 @@ scale_applied() {
     "$BIN/shm" status --json 2>/dev/null \
         | jq -e '.outputs[] | select(.name == "HEADLESS-1") | .current.scale == 1.5' >/dev/null 2>&1
 }
+# Die Workspace-Regel zeigt auf den Ausgang der Rolle.
+rule_points_to() {
+    hyprctl workspacerules -j 2>/dev/null \
+        | jq -e --arg ws "$1" --arg mon "$2" \
+            '.[] | select(.workspaceString == $ws) | .monitor == $mon' >/dev/null 2>&1
+}
+# Der Workspace liegt auf dem Ausgang der Rolle.
+workspace_on() {
+    hyprctl workspaces -j 2>/dev/null \
+        | jq -e --arg ws "$1" --arg mon "$2" \
+            '.[] | select((.id | tostring) == $ws) | .monitor == $mon' >/dev/null 2>&1
+}
 
 # Die Regeln weichen absichtlich ab, damit sich Planen pruefen laesst.
 cat >"$XDG_CONFIG_HOME/smart-hyprland-monitors/config.toml" <<CFG
 [[output]]
 name = "HEADLESS-1"
+role = "left"
 position = [0, 0]
 scale = 1.5
+
+[workspaces]
+left = [11]
+main = [1]
 CFG
 
 hyprctl output create headless >/dev/null 2>&1
@@ -139,6 +156,11 @@ hyprctl output remove HEADLESS-2 >/dev/null 2>&1
 wait_for "Abgang erkannt" "status_gone HEADLESS-2"
 hyprctl output create headless >/dev/null 2>&1
 wait_for "Zugang erkannt" "status_has HEADLESS-3"
+# D1: die Ausgangsmenge hat sich geaendert — die Zuordnung wird von selbst neu
+# berechnet: die Rolle "main" wandert von HEADLESS-2 auf HEADLESS-3.
+wait_for "Regel: Workspace 1 -> HEADLESS-3 (Zuordnung neu berechnet)" "rule_points_to 1 HEADLESS-3"
+wait_for "Workspace 1 liegt auf HEADLESS-3" "workspace_on 1 HEADLESS-3"
+wait_for "Regel: Workspace 11 -> HEADLESS-1 (unveraendert)" "rule_points_to 11 HEADLESS-1"
 
 echo "Apply:"
 apply="$("$BIN/shm" apply 2>&1)"
@@ -149,6 +171,18 @@ if wait_for "Apply angekommen (scale 1.5 am Ausgang)" "scale_applied"; then
 else
     echo "       Apply meldete: ${apply//$'\n'/ }"
 fi
+
+# Workspace-Zuordnung: die Rolle "left" traegt den Workspace 11. Die Regel wird zur
+# Laufzeit geschrieben, der Workspace auf den Ausgang der Rolle gelegt.
+echo "Workspace-Zuordnung (Rolle -> Ausgang):"
+wait_for "Rolle links steht am Ausgang" "$BIN/shm status --json 2>/dev/null | jq -e '.outputs[] | select(.name == \"HEADLESS-1\") | .role == \"left\"' >/dev/null 2>&1"
+wait_for "Regel: Workspace 11 -> HEADLESS-1" "rule_points_to 11 HEADLESS-1"
+wait_for "Workspace 11 liegt auf HEADLESS-1" "workspace_on 11 HEADLESS-1"
+# Ein vorhandener Workspace wird nachgezogen: erst verschoben, dann geholt.
+hyprctl dispatch 'hl.dsp.workspace.move({ workspace = "11", monitor = "HEADLESS-2" })' >/dev/null 2>&1
+sleep 0.5
+"$BIN/shm" apply >/dev/null 2>&1
+wait_for "Workspace 11 zurueck auf HEADLESS-1 (nachgezogen)" "workspace_on 11 HEADLESS-1"
 
 # L1: der Ausgang verschwindet, er wird nicht nur dunkel. Der Deckelpfad schaltet genau so
 # ab; hier wird derselbe wlr-Weg ueber `shm set` geprueft, weil im E2E kein logind da ist.

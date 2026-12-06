@@ -8,6 +8,7 @@ pub mod config;
 pub mod daemon;
 pub mod engine;
 pub mod hypr;
+pub mod roles;
 pub mod service;
 pub mod state;
 pub mod wlr;
