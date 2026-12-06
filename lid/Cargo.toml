@@ -1,6 +1,6 @@
 [package]
 name = "lid"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Deckel- und Suspend-Entscheidung fuer Smart Hyprland Monitors (logind ueber D-Bus)"
 

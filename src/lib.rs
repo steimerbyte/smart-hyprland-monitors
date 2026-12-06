@@ -5,10 +5,12 @@
 
 pub mod cli;
 pub mod config;
+pub mod config_edit;
 pub mod daemon;
 pub mod engine;
 pub mod hypr;
 pub mod roles;
 pub mod service;
 pub mod state;
+pub mod workspaces;
 pub mod wlr;

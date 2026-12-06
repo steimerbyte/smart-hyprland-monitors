@@ -52,6 +52,34 @@ pub struct Status {
     /// `ignore|suspend|lock-suspend` — damit die GUI den Ist-Zustand zeigen kann.
     pub lid_policy: String,
     pub lid_only_without_external: bool,
+    /// Ist die interaktive Workspace-Steuerung aktiv (`workspaces.enabled`)?
+    pub workspaces_enabled: bool,
+}
+
+/// Ein Workspace in der Ansicht (wie in `ListWorkspaces` übertragen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceEntry {
+    /// Die Adresse für Selector und Lua-Calls: eine Nummer („11"), ein Name
+    /// („Arbeit") oder „special:x". Die verlässliche Kennung — benannte und
+    /// Special-Workspaces haben keine Hyprland-ID.
+    pub address: String,
+    /// Anzeigename: der Name des Workspaces, sonst die Nummer; leer, wenn
+    /// `labels_only_when_occupied` und der Workspace weder belegt noch aktiv ist.
+    pub label: String,
+    pub active: bool,
+    pub occupied: bool,
+    /// Anzahl offener Fenster.
+    pub windows: u32,
+}
+
+/// Die Workspaces eines Ausgangs, nach seiner Rolle gruppiert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceGroup {
+    /// Die Rolle, die diesen Ausgang trägt (`main`, `left`, …).
+    pub role: String,
+    /// Der Ausgangsname.
+    pub output: String,
+    pub workspaces: Vec<WorkspaceEntry>,
 }
 
 /// Implementiert der Daemon; der Server hier kennt keine Ausgangslogik.
@@ -69,4 +97,22 @@ pub trait Backend: Send + Sync + 'static {
     fn reload(&self) -> Result<bool, Error>;
     fn set_lid_policy(&self, policy: &str, only_without_external: bool) -> Result<(), Error>;
     fn status(&self) -> Status;
+
+    // Workspace-Steuerung — alle hinter `workspaces.enabled`; ohne den Schalter
+    // antwortet der Server mit `Error::NotEnabled`.
+
+    /// Die Workspaces je Rolle und Ausgang (wie `shm workspaces`).
+    fn list_workspaces(&self) -> Result<Vec<WorkspaceGroup>, Error>;
+    /// Wechsle auf den Workspace — auf seinem eigenen Ausgang. `address` ist die
+    /// Kennung („11", „Arbeit", „special:x").
+    fn focus_workspace(&self, address: &str) -> Result<bool, Error>;
+    /// Verschiebe den Workspace auf einen anderen Ausgang.
+    fn move_workspace(&self, address: &str, monitor: &str) -> Result<bool, Error>;
+    /// Den Special-Workspace des fokussierten Ausgangs umschalten.
+    fn toggle_special_workspace(&self) -> Result<bool, Error>;
+    /// Benenne einen Workspace um; leere Namen sind nicht erlaubt.
+    fn rename_workspace(&self, address: &str, name: &str) -> Result<bool, Error>;
+    /// Rolle eines Ausgangs ändern — gezielte Textaenderung in der Config, dann Reload.
+    /// Fehlt die Regel des Ausgangs: `Error::Failed("keine Regel fuer diesen Ausgang")`.
+    fn set_role(&self, output: &str, role: &str) -> Result<bool, Error>;
 }

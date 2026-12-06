@@ -370,7 +370,145 @@ impl dbus::Backend for Service {
             version: env!("CARGO_PKG_VERSION").to_string(),
             lid_policy: policy_name(inner.lid_policy).to_string(),
             lid_only_without_external: inner.lid_only_without_external,
+            workspaces_enabled: inner.config.workspaces.enabled(),
         }
+    }
+
+    fn list_workspaces(&self) -> Result<Vec<dbus::WorkspaceGroup>, dbus::Error> {
+        self.check_workspaces_enabled()?;
+        let mut inner = self.lock();
+        inner.client.refresh().map_err(dbus::Error::Failed)?;
+        let heads = inner.client.heads();
+        let monitors = self.ipc.monitors().map_err(dbus::Error::Failed)?;
+        let workspaces = self.ipc.workspaces().map_err(dbus::Error::Failed)?;
+        let plan = roles::assign(&inner.config, &engine::candidates(&heads, &monitors));
+        let options = crate::workspaces::WorkspaceOptions::from_config(&inner.config);
+        let groups = crate::workspaces::build(&plan, &monitors, &workspaces, &options);
+        Ok(groups
+            .into_iter()
+            .map(|group| dbus::WorkspaceGroup {
+                role: group.role,
+                output: group.output,
+                workspaces: group
+                    .workspaces
+                    .into_iter()
+                    .map(|entry| dbus::WorkspaceEntry {
+                        address: entry.address,
+                        label: entry.label,
+                        active: entry.active,
+                        occupied: entry.occupied,
+                        windows: entry.windows as u32,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    fn focus_workspace(&self, address: &str) -> Result<bool, dbus::Error> {
+        self.check_workspaces_enabled()?;
+        self.dispatch_workspace(&crate::workspaces::focus_call(address))
+    }
+
+    fn move_workspace(&self, address: &str, monitor: &str) -> Result<bool, dbus::Error> {
+        self.check_workspaces_enabled()?;
+        self.dispatch_workspace(&crate::workspaces::move_call(address, monitor))
+    }
+
+    fn toggle_special_workspace(&self) -> Result<bool, dbus::Error> {
+        self.check_workspaces_enabled()?;
+        self.dispatch_workspace(&crate::workspaces::toggle_special_call())
+    }
+
+    fn rename_workspace(&self, address: &str, name: &str) -> Result<bool, dbus::Error> {
+        self.check_workspaces_enabled()?;
+        if name.trim().is_empty() {
+            return Err(dbus::Error::Failed(
+                "leerer Name — Workspace nicht umbenannt".to_string(),
+            ));
+        }
+        self.dispatch_workspace(&crate::workspaces::rename_call(address, name))
+    }
+
+    fn set_role(&self, output: &str, role: &str) -> Result<bool, dbus::Error> {
+        self.check_workspaces_enabled()?;
+        // Leere Rolle = entfernen („automatisch"); sonst muss sie gueltig sein.
+        if !role.is_empty() && !crate::config::valid_role(role) {
+            return Err(dbus::Error::InvalidArgs(format!(
+                "role {role:?}: erlaubt sind Buchstaben, Ziffern, `-` und `_`"
+            )));
+        }
+        // Identität aus dem laufenden Zustand: der Daemon kennt make/model/serial.
+        let mut inner = self.lock();
+        inner.client.refresh().map_err(dbus::Error::Failed)?;
+        let heads = inner.client.heads();
+        let head = heads
+            .iter()
+            .find(|h| h.name == output)
+            .ok_or_else(|| dbus::Error::NoSuchOutput(format!("Ausgang {output:?} gibt es nicht")))?
+            .clone();
+        let head_id = crate::config::HeadId {
+            name: head.name.clone(),
+            make: head.make.clone(),
+            model: head.model.clone(),
+            serial: head.serial.clone(),
+        };
+        drop(inner);
+        // Unter der Schreibsperre lesen, editieren, validieren und schreiben (Blocker c+e).
+        let path = self.config_path.clone();
+        let result = crate::config_edit::with_config_lock(&path, |text| {
+            // Blocker c: erst die ** Wirksame** Regel finden — Rule::matches-Semantik,
+            // nicht das rohe Textpattern. Ein explizites `model = ""` ist ein
+            // gesetztes Feld und muss exakt passen.
+            let config = crate::config::Config::parse(text, &path)
+                .map_err(|e| format!("Config {}: {e}", path.display()))?;
+            let rule = config
+                .rule_for(&head_id)
+                .ok_or_else(|| "keine Regel fuer diesen Ausgang".to_string())?;
+            if !rule.has_identity() {
+                // Eine leere Regel (ohne Identitätsfeld) matched nicht — sie kann nicht
+                // bearbeitet werden; Regeln anlegen ist erst 0.7.0.
+                return Err(
+                    "keine Regel fuer diesen Ausgang — Regel anlegen ist 0.7.0".to_string(),
+                );
+            }
+            if role.is_empty() {
+                // Rolle entfernen: die `role`-Zeile geht weg, nicht leer.
+                crate::config_edit::remove_output_role_text(text, &head_id)
+            } else {
+                crate::config_edit::set_output_role_text(text, &head_id, role)
+            }
+        });
+        result.map_err(dbus::Error::Failed)?;
+        // Neu laden und zuordnen — wie `shm reload`.
+        //
+        // Der Rueckgabewert ist die Rolle, **nicht** das `applied`-Flag des Reconcile:
+        // `reload()` liefert `reconcile()`, also „Ausgangseigenschaften angewendet" — bei
+        // unveraenderten Ausgaengen `false`, obwohl die Rollaenderung erfolgt und
+        // persistiert ist. Der Fehlerweg bleibt der Reconcile-Weg.
+        self.reload()?;
+        Ok(true)
+    }
+}
+
+impl Service {
+    /// Gate für die Workspace-Steuerung: ohne `workspaces.enabled` keine Aktion.
+    fn check_workspaces_enabled(&self) -> Result<(), dbus::Error> {
+        let inner = self.lock();
+        if inner.config.workspaces.enabled() {
+            return Ok(());
+        }
+        Err(dbus::Error::NotEnabled(
+            dbus::WORKSPACES_DISABLED.to_string(),
+        ))
+    }
+
+    /// Ein Lua-Call über den IPC — die Antwort von Hyprland entscheidet.
+    fn dispatch_workspace(&self, call: &str) -> Result<bool, dbus::Error> {
+        let reply = self.ipc.dispatch(call).map_err(dbus::Error::Failed)?;
+        if crate::workspaces::dispatch_failed(&reply) {
+            return Err(dbus::Error::Failed(reply.trim().to_string()));
+        }
+        Ok(true)
     }
 }
 

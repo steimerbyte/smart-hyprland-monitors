@@ -114,7 +114,42 @@ impl dbus::Backend for Mock {
             version: "test".to_string(),
             lid_policy: "suspend".to_string(),
             lid_only_without_external: true,
+            workspaces_enabled: true,
         }
+    }
+
+    fn list_workspaces(&self) -> Result<Vec<dbus::WorkspaceGroup>, dbus::Error> {
+        Ok(vec![dbus::WorkspaceGroup {
+            role: "main".to_string(),
+            output: "DP-5".to_string(),
+            workspaces: vec![dbus::WorkspaceEntry {
+                address: "1".to_string(),
+                label: "1".to_string(),
+                active: true,
+                occupied: true,
+                windows: 2,
+            }],
+        }])
+    }
+
+    fn focus_workspace(&self, _address: &str) -> Result<bool, dbus::Error> {
+        Ok(true)
+    }
+
+    fn move_workspace(&self, _address: &str, _monitor: &str) -> Result<bool, dbus::Error> {
+        Ok(true)
+    }
+
+    fn toggle_special_workspace(&self) -> Result<bool, dbus::Error> {
+        Ok(true)
+    }
+
+    fn rename_workspace(&self, _address: &str, _name: &str) -> Result<bool, dbus::Error> {
+        Ok(true)
+    }
+
+    fn set_role(&self, _output: &str, _role: &str) -> Result<bool, dbus::Error> {
+        Ok(true)
     }
 }
 
@@ -186,6 +221,8 @@ fn worker_runs_off_the_calling_thread_and_refreshes_after_apply() {
         }
         _ => panic!("auf Refresh folgt State"),
     }
+    // Die Workspace-Liste kommt nach dem State (nur lesend, Scope b).
+    assert!(matches!(events.recv_blocking().unwrap(), Event::Workspaces(_)));
 
     tx.send_blocking(Cmd::Apply).expect("Befehl");
     assert!(matches!(events.recv_blocking().unwrap(), Event::Busy(true)));
@@ -198,9 +235,10 @@ fn worker_runs_off_the_calling_thread_and_refreshes_after_apply() {
         }
         _ => panic!("auf Apply folgt State ohne separates Refresh"),
     }
+    assert!(matches!(events.recv_blocking().unwrap(), Event::Workspaces(_)));
     assert!(matches!(
         events.recv_blocking().unwrap(),
-        Event::Message(ref m) if m == "Regeln angewendet"
+        Event::Message(m) if m == "Regeln angewendet"
     ));
     assert!(matches!(events.recv_blocking().unwrap(), Event::Busy(false)));
 }
@@ -235,6 +273,7 @@ fn worker_meldet_busy_bevor_apply_laeuft() {
     );
     // Der Rest kommt nach der Verzögerung nach.
     assert!(matches!(events.recv_blocking().unwrap(), Event::State { .. }));
+    assert!(matches!(events.recv_blocking().unwrap(), Event::Workspaces(_)));
     assert!(matches!(events.recv_blocking().unwrap(), Event::Message(_)));
     assert!(matches!(events.recv_blocking().unwrap(), Event::Busy(false)));
 }

@@ -28,6 +28,8 @@ use canvas::Canvas;
 pub(crate) struct App {
     pub(crate) area: gtk::DrawingArea,
     pub(crate) list: gtk::ListBox,
+    /// Die Workspaces je Rolle — nur lesend (Scope b), keine Editier-Widgets.
+    pub(crate) workspace_list: gtk::ListBox,
     pub(crate) settings: gtk::Box,
     pub(crate) status: gtk::Label,
     pub(crate) apply: gtk::Button,
@@ -65,6 +67,7 @@ fn build_ui(app: &adw::Application) {
     let ui = App {
         area: chrome.area,
         list: chrome.list,
+        workspace_list: chrome.workspace_list,
         settings: chrome.settings,
         status: chrome.status,
         apply: chrome.apply,
@@ -170,6 +173,7 @@ impl App {
                     self.refresh();
                 }
             }
+            Event::Workspaces(groups) => self.apply_workspaces(groups),
         }
     }
 
@@ -218,6 +222,42 @@ impl App {
 
         self.rebuild_settings();
         self.area.queue_draw();
+    }
+
+    /// Die Workspace-Liste fuellen — **nur lesend** (Scope b): keine Editier-Widgets,
+    /// keine Rueckmeldung an den Daemon.
+    fn apply_workspaces(&self, groups: Vec<shm_gui::model::Group>) {
+        while let Some(row) = self.workspace_list.row_at_index(0) {
+            self.workspace_list.remove(&row);
+        }
+        for group in &groups {
+            let row = gtk::ListBoxRow::new();
+            let body = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            body.set_margin_top(6);
+            body.set_margin_bottom(6);
+            body.set_margin_start(10);
+            body.set_margin_end(10);
+            let title = gtk::Label::new(Some(&format!("{} ({})", group.role, group.output)));
+            title.set_xalign(0.0);
+            title.add_css_class("heading");
+            body.append(&title);
+            for entry in &group.workspaces {
+                let marks = format!(
+                    "{}{}",
+                    if entry.active { "aktiv " } else { "" },
+                    if entry.occupied { "belegt" } else { "" }
+                );
+                let label = gtk::Label::new(Some(&format!(
+                    "  {} {marks} {} Fenster",
+                    entry.address, entry.windows
+                )));
+                label.set_xalign(0.0);
+                label.add_css_class("dim-label");
+                body.append(&label);
+            }
+            row.set_child(Some(&body));
+            self.workspace_list.append(&row);
+        }
     }
 
     fn select(&self, name: &str) {

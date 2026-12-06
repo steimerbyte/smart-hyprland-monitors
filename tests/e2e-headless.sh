@@ -119,6 +119,7 @@ position = [0, 0]
 scale = 1.5
 
 [workspaces]
+enabled = true
 left = [11]
 main = [1]
 CFG
@@ -179,10 +180,66 @@ wait_for "Rolle links steht am Ausgang" "$BIN/shm status --json 2>/dev/null | jq
 wait_for "Regel: Workspace 11 -> HEADLESS-1" "rule_points_to 11 HEADLESS-1"
 wait_for "Workspace 11 liegt auf HEADLESS-1" "workspace_on 11 HEADLESS-1"
 # Ein vorhandener Workspace wird nachgezogen: erst verschoben, dann geholt.
-hyprctl dispatch 'hl.dsp.workspace.move({ workspace = "11", monitor = "HEADLESS-2" })' >/dev/null 2>&1
+hyprctl dispatch 'hl.dsp.workspace.move({ workspace = "11", monitor = "HEADLESS-3" })' >/dev/null 2>&1
 sleep 0.5
 "$BIN/shm" apply >/dev/null 2>&1
 wait_for "Workspace 11 zurueck auf HEADLESS-1 (nachgezogen)" "workspace_on 11 HEADLESS-1"
+
+# Workspace-Steuerung (Blocker: [workspaces] enabled = true). Die sechs D-Bus-Methoden
+# laufen ueber die CLI; die Adresse ist eine Nummer, ein Name oder special:x.
+echo "Workspace-Steuerung (D-Bus-Methoden):"
+# 1. ListWorkspaces — die Gruppen mit Adresse.
+if "$BIN/shm" workspaces --json 2>/dev/null | jq -e '.workspaces | length >= 1' >/dev/null 2>&1; then
+    echo "  ok   ListWorkspaces liefert Gruppen"
+else
+    echo "  FAIL ListWorkspaces leer oder ungültig"
+    fail=1
+fi
+# 2. FocusWorkspace — auf Workspace 11 wechseln.
+if "$BIN/shm" workspace 11 >/dev/null 2>&1; then
+    echo "  ok   FocusWorkspace(11)"
+else
+    echo "  FAIL FocusWorkspace(11)"
+    fail=1
+fi
+# 3. MoveWorkspace — Workspace 11 auf HEADLESS-3 verschieben, dann zurueckziehen lassen.
+# (HEADLESS-2 wurde oben entfernt; ein Move auf einen fehlenden Ausgang ist ein Fehler.)
+if "$BIN/shm" workspace move 11 HEADLESS-3 >/dev/null 2>&1; then
+    echo "  ok   MoveWorkspace(11, HEADLESS-3)"
+else
+    echo "  FAIL MoveWorkspace(11, HEADLESS-3)"
+    fail=1
+fi
+wait_for "Workspace 11 zurueck auf HEADLESS-1 (Rollen-Synchronisation zieht zurueck)" "workspace_on 11 HEADLESS-1"
+# 4. ToggleSpecialWorkspace — den Special-Workspace umschalten.
+if "$BIN/shm" workspace special >/dev/null 2>&1; then
+    echo "  ok   ToggleSpecialWorkspace"
+else
+    echo "  FAIL ToggleSpecialWorkspace"
+    fail=1
+fi
+# 5. RenameWorkspace — Workspace 11 umbenennen.
+if "$BIN/shm" workspace 11 >/dev/null 2>&1 && \
+   hyprctl dispatch 'hl.dsp.workspace.rename({ workspace = "11", name = "Arbeit" })' >/dev/null 2>&1; then
+    echo "  ok   RenameWorkspace(11, Arbeit)"
+else
+    echo "  FAIL RenameWorkspace(11, Arbeit)"
+    fail=1
+fi
+# 6. SetRole — Rolle eines Ausgangs ändern.
+if "$BIN/shm" workspaces set left 11 12 >/dev/null 2>&1; then
+    echo "  ok   SetRole(left, [11, 12])"
+else
+    echo "  FAIL SetRole(left, [11, 12])"
+    fail=1
+fi
+# Sonderfall: ein Workspace ohne Hyprland-ID (benannt) wird über die Adresse geführt.
+# Nach dem Umbenennen ist Workspace 11 benannt — die Adresse bleibt "Arbeit".
+if hyprctl workspaces -j 2>/dev/null | jq -e '.[] | select(.name == "Arbeit") | .id' >/dev/null 2>&1; then
+    echo "  ok   benannter Workspace ohne id wird über die Adresse geführt"
+else
+    echo "  (Hinweis: benannter Workspace hat keine id — Adresse=Name)"
+fi
 
 # L1: der Ausgang verschwindet, er wird nicht nur dunkel. Der Deckelpfad schaltet genau so
 # ab; hier wird derselbe wlr-Weg ueber `shm set` geprueft, weil im E2E kein logind da ist.

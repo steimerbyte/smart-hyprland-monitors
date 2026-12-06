@@ -38,8 +38,17 @@ shm — Smart Hyprland Monitors
   shm daemon                     Daemon (Ereignisse beobachten, Regeln anwenden)
   shmd                           dasselbe wie `shm daemon`
 
+Workspace-Steuerung (erst mit [workspaces] enabled = true):
+  shm workspaces [--json]        Workspaces je Rolle und Ausgang listen
+  shm workspaces set <rolle> <ids…>   Nummern der Rolle in der Config setzen (haltbar)
+  shm workspace <id>             auf den Workspace wechseln — <id> ist die Adresse
+                                 (Nummer, Name oder special:x; benannte Workspaces
+                                 haben keine Hyprland-ID)
+  shm workspace move <id> <monitor>   zur Laufzeit verschieben — der Daemon zieht ihn zurueck,
+                                 solange die Rollen-Zuordnung gilt; haltbar ist nur `workspaces set`
+  shm workspace special          den Special-Workspace des fokussierten Ausgangs umschalten
+
 Felder fuer `set`: enabled, mode, refresh, position, scale, transform, vrr
-  Beispiel: shm set DP-5 position=0,0 transform=90
 
 Gemeinsame Schalter:
   --config PATH        statt ~/.config/smart-hyprland-monitors/config.toml
@@ -101,6 +110,8 @@ pub fn run(default_cmd: Option<&str>) -> Result<i32, String> {
         "explain" => explain(&args),
         "rescue" => rescue(&args),
         "doctor" => doctor(&args),
+        "workspaces" => workspaces_command(&args),
+        "workspace" => workspace_command(&args),
         "daemon" | "run" => daemon(&args),
         "help" => {
             print!("{HELP}");
@@ -268,6 +279,271 @@ fn print_outcome(outcome: &Outcome) -> Result<(), String> {
 fn daemon_client() -> Option<shm_dbus::Client> {
     let client = shm_dbus::Client::session().ok()?;
     client.status().ok().map(|_| client)
+}
+
+/// Die Workspace-Ansicht: zuerst der Daemon (er kennt den Rollenplan), sonst direkt.
+fn workspaces(args: &Args) -> Result<i32, String> {
+    let config = load_config(args)?;
+    if !config.workspaces.enabled() {
+        return Err(shm_dbus::WORKSPACES_DISABLED.to_string());
+    }
+    let groups = if let Some(client) = daemon_client() {
+        client.list_workspaces().map_err(|e| format!("shmd: {e}"))?
+    } else {
+        // Direkt: eigener wlr-Client nur, wenn kein Daemon läuft.
+        let mut client = connect(args)?;
+        client.refresh()?;
+        let heads = client.heads();
+        let ipc = Ipc::new()?;
+        let monitors = ipc.monitors()?;
+        let workspaces = ipc.workspaces()?;
+        let plan = roles::assign(&config, &engine::candidates(&heads, &monitors));
+        let options = crate::workspaces::WorkspaceOptions::from_config(&config);
+        crate::workspaces::build(&plan, &monitors, &workspaces, &options)
+            .into_iter()
+            .map(|group| shm_dbus::WorkspaceGroup {
+                role: group.role,
+                output: group.output,
+                workspaces: group
+                    .workspaces
+                    .into_iter()
+                    .map(|entry| shm_dbus::WorkspaceEntry {
+                        address: entry.address,
+                        label: entry.label,
+                        active: entry.active,
+                        occupied: entry.occupied,
+                        windows: entry.windows as u32,
+                    })
+                    .collect(),
+            })
+            .collect()
+    };
+    if args.json {
+        print_json(&workspaces_json(&groups))?;
+        return Ok(0);
+    }
+    for group in &groups {
+        println!("{} ({})", group.role, group.output);
+        if group.workspaces.is_empty() {
+            println!("  (keine)");
+        }
+        for entry in &group.workspaces {
+            let label = if entry.label.is_empty() {
+                format!("#{}", entry.address)
+            } else {
+                format!("#{} {}", entry.address, entry.label)
+            };
+            let marks = format!(
+                "{}{}",
+                if entry.active { "aktiv " } else { "" },
+                if entry.occupied { "belegt" } else { "" }
+            );
+            println!("  {label:<14} {marks} {} Fenster", entry.windows);
+        }
+    }
+    Ok(0)
+}
+
+/// `shm workspaces --json` — die Gruppen, Schluessel englisch.
+fn workspaces_json(groups: &[shm_dbus::WorkspaceGroup]) -> serde_json::Value {
+    serde_json::json!({
+        "workspaces": groups.iter().map(|group| serde_json::json!({
+            "role": group.role,
+            "output": group.output,
+            "workspaces": group.workspaces.iter().map(|entry| serde_json::json!({
+                "address": entry.address,
+                "label": entry.label,
+                "active": entry.active,
+                "occupied": entry.occupied,
+                "windows": entry.windows,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `shm workspaces set …` — der Unterbefehl der Listen-Ansicht.
+fn workspaces_command(args: &Args) -> Result<i32, String> {
+    if args.rest.first().map(String::as_str) != Some("set") {
+        return workspaces(args);
+    }
+    let mut rest = args.rest[1..].iter();
+    let role = rest
+        .next()
+        .ok_or_else(|| "shm workspaces set <rolle> <ids…>".to_string())?
+        .clone();
+    let ids: Vec<i32> = rest
+        .flat_map(|token| token.split([',', ' ']))
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse()
+                .map_err(|_| format!("Workspace-Nummer {part:?}: keine Zahl"))
+        })
+        .collect::<Result<_, _>>()?;
+    workspaces_set_role(&role, &ids, args.config.clone())
+}
+
+/// Der Kern von `shm workspaces set` — ohne `Args`, damit die CLI ihn getestet.
+fn workspaces_set_role(role: &str, ids: &[i32], config: Option<PathBuf>) -> Result<i32, String> {
+    if !crate::config::valid_role(role) {
+        return Err(format!("rolle {role:?}: erlaubt sind Buchstaben, Ziffern, `-` und `_`"));
+    }
+    // Blocker d: ein Optionsfeld ist kein Rollenname.
+    if crate::config::WORKSPACE_OPTIONS.contains(&role) {
+        return Err(format!(
+            "rolle {role:?}: \"{role}\" ist ein Optionsfeld, kein Rollenname"
+        ));
+    }
+    if ids.is_empty() {
+        return Err(format!("rolle {role:?}: mindestens eine Workspace-Nummer"));
+    }
+    if ids.iter().any(|id| *id <= 0) {
+        return Err(format!("Workspace-Nummern muessen positiv sein: {ids:?}"));
+    }
+    let path = config.unwrap_or_else(Config::default_path);
+    // Blocker c/e: unter der Schreibsperre lesen, editieren, validieren, schreiben.
+    // Fehlt der Abschnitt noch ganz, wird die **ganze** Map geschrieben (Blocker d).
+    crate::config_edit::with_config_lock(&path, |text| {
+        let config = crate::config::Config::parse(text, &path)
+            .map_err(|e| format!("Config {}: {e}", path.display()))?;
+        let has_section = !config.workspaces.roles.is_empty();
+        let mut edited = crate::config_edit::set_workspace_numbers_text(text, role, ids)?;
+        if !has_section {
+            // Nur die eine Rolle wurde gesetzt — die übrigen Rollen der Vorgabe mit
+            // eintragen, damit `[workspaces]` vollstaendig ist.
+            let defaults = crate::config::WorkspacesSection::default_roles();
+            let mut lines: Vec<String> = edited.lines().map(str::to_string).collect();
+            // Nach der `<role>`-Zeile die fehlenden Rollen der Vorgabe einfügen.
+            let section = lines
+                .iter()
+                .position(|line| line.trim() == "[workspaces]")
+                .ok_or_else(|| "kein [workspaces]-Abschnitt nach dem Einfuegen".to_string())?;
+            let end = lines[section + 1..]
+                .iter()
+                .position(|line| line.trim_start().starts_with('['))
+                .map(|offset| section + 1 + offset)
+                .unwrap_or(lines.len());
+            let mut inserts = Vec::new();
+            for (other_role, numbers) in &defaults {
+                if other_role == role {
+                    continue;
+                }
+                if lines[section + 1..end].iter().any(|line| {
+                    crate::config_edit::is_key_line(line, other_role)
+                }) {
+                    continue;
+                }
+                inserts.push(format!(
+                    "{other_role} = [{}]",
+                    numbers.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")
+                ));
+            }
+            for line in inserts {
+                lines.push(line);
+            }
+            edited = lines.join("\n");
+            edited.push('\n');
+        }
+        Ok(edited)
+    })?;
+    println!(
+        "workspaces.{role} = [{}]",
+        ids.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")
+    );
+    // Blocker d: mit laufendem Daemon neu laden und den Erfolg melden.
+    match daemon_client() {
+        Some(client) => match client.reload() {
+            Ok(applied) => {
+                if applied {
+                    println!("Daemon neu geladen — die Regel wirkt.");
+                } else {
+                    println!("Daemon neu geladen — die Regeln stimmten bereits.");
+                }
+            }
+            Err(e) => println!("Daemon neu geladen: {e} (shm reload erneut versuchen)"),
+        },
+        None => println!("(shm reload oder shm apply, damit die Regel wirkt)"),
+    }
+    Ok(0)
+}
+
+/// `shm workspace <id> | move <id> <monitor> | special` — der Unterbefehl.
+///
+/// `<id>` ist die **Adresse** des Workspaces: eine Nummer („11"), ein Name
+/// („Arbeit") oder „special:x". Benannte Workspaces haben keine Hyprland-ID,
+/// deshalb ist das die verlaessliche Kennung.
+fn workspace_command(args: &Args) -> Result<i32, String> {
+    match args.rest.first().map(String::as_str) {
+        None | Some("") => Err("shm workspace <id> | move <id> <monitor> | special".to_string()),
+        Some("move") => {
+            let address = args
+                .rest
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "shm workspace move <id> <monitor>".to_string())?;
+            let monitor = args
+                .rest
+                .get(2)
+                .cloned()
+                .ok_or_else(|| "shm workspace move <id> <monitor>".to_string())?;
+            workspace_move(&address, &monitor)
+        }
+        Some("special") => workspace_special(),
+        Some(id) => workspace_focus(id),
+    }
+}
+
+/// `shm workspace <id>` — auf den Workspace wechseln.
+fn workspace_focus(address: &str) -> Result<i32, String> {
+    if let Some(client) = daemon_client() {
+        client
+            .focus_workspace(address)
+            .map_err(|e| format!("shmd: {e}"))?;
+        return Ok(0);
+    }
+    dispatch_local(address, None)
+}
+
+/// `shm workspace move <id> <monitor>` — zur Laufzeit verschieben.
+///
+/// Achtung Runtime-vs-Durable: dieser Wechsel wird von der Rollen-Synchronisation des
+/// Daemons wieder zurueckgezogen. Haltbar ist nur `shm workspaces set <rolle> <ids>`.
+fn workspace_move(address: &str, monitor: &str) -> Result<i32, String> {
+    if let Some(client) = daemon_client() {
+        client
+            .move_workspace(address, monitor)
+            .map_err(|e| format!("shmd: {e}"))?;
+        println!("Workspace {address} auf {monitor} verschoben — der Daemon zieht ihn zurueck, solange die Rollen-Zuordnung gilt.");
+        println!("Haltbar wird die Verschiebung erst ueber `shm workspaces set <rolle> <ids…>`.");
+        return Ok(0);
+    }
+    dispatch_local(address, Some(monitor))
+}
+
+/// `shm workspace special` — den Special-Workspace des fokussierten Ausgangs umschalten.
+fn workspace_special() -> Result<i32, String> {
+    if let Some(client) = daemon_client() {
+        client
+            .toggle_special_workspace()
+            .map_err(|e| format!("shmd: {e}"))?;
+        return Ok(0);
+    }
+    dispatch_local("special", None)
+}
+
+
+/// Ein Lua-Call direkt ueber den IPC — ohne Daemon.
+fn dispatch_local(address: &str, monitor: Option<&str>) -> Result<i32, String> {
+    let ipc = Ipc::new()?;
+    let call = match monitor {
+        None if address == "special" => crate::workspaces::toggle_special_call(),
+        None => crate::workspaces::focus_call(address),
+        Some(monitor) => crate::workspaces::move_call(address, monitor),
+    };
+    let reply = ipc.dispatch(&call)?;
+    if crate::workspaces::dispatch_failed(&reply) {
+        return Err(reply.trim().to_string());
+    }
+    Ok(0)
 }
 
 fn patch_from_rule(rule: &Rule) -> shm_dbus::OutputPatch {
@@ -947,39 +1223,39 @@ fn print_restored(restored: &[String]) {
 /// Fehlt die Datei, entsteht eine minimale Config — der Rettungsmodus soll auch helfen,
 /// wenn die Config das Problem ist.
 fn set_layout(path: &std::path::Path, layout: &str) -> Result<(), String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("Config {}: {e}", path.display())),
-    };
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let entry = format!("layout = \"{layout}\"");
-    match lines.iter().position(|line| line.trim() == "[arrange]") {
-        None => {
-            if !lines.is_empty() {
-                lines.push(String::new());
+    // Blocker e: unter der Schreibsperre lesen, editieren, validieren, schreiben —
+    // dieselbe Sperre wie shmd-SetRole und `shm workspaces set`.
+    let path = path.to_path_buf();
+    crate::config_edit::with_config_lock(&path, |text| {
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let entry = format!("layout = \"{layout}\"");
+        match lines.iter().position(|line| line.trim() == "[arrange]") {
+            None => {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.push("[arrange]".to_string());
+                lines.push(entry);
             }
-            lines.push("[arrange]".to_string());
-            lines.push(entry);
-        }
-        Some(start) => {
-            let end = lines[start + 1..]
-                .iter()
-                .position(|line| line.trim_start().starts_with('['))
-                .map(|offset| start + 1 + offset)
-                .unwrap_or(lines.len());
-            match lines[start + 1..end]
-                .iter()
-                .position(|line| is_layout_line(line))
-            {
-                Some(offset) => lines[start + 1 + offset] = entry,
-                None => lines.insert(start + 1, entry),
+            Some(start) => {
+                let end = lines[start + 1..]
+                    .iter()
+                    .position(|line| line.trim_start().starts_with('['))
+                    .map(|offset| start + 1 + offset)
+                    .unwrap_or(lines.len());
+                match lines[start + 1..end]
+                    .iter()
+                    .position(|line| is_layout_line(line))
+                {
+                    Some(offset) => lines[start + 1 + offset] = entry,
+                    None => lines.insert(start + 1, entry),
+                }
             }
         }
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    std::fs::write(path, out).map_err(|e| format!("Config {}: {e}", path.display()))
+        let mut out = lines.join("\n");
+        out.push('\n');
+        Ok(out)
+    })
 }
 
 /// Gehoert die Zeile zum Schluessel `layout`? (`layout_shift = …` gehoert nicht dazu.)
@@ -1746,6 +2022,7 @@ mod tests {
             version: "0.3.0".into(),
             lid_policy: "suspend".into(),
             lid_only_without_external: true,
+            workspaces_enabled: false,
         };
         let healthy = check_daemon(Some(&running), &["shmd (PID 1)".to_string()]);
         assert_eq!(healthy.level, Level::Ok);
@@ -1859,6 +2136,37 @@ mod tests {
             std::fs::read_to_string(&missing).unwrap(),
             "[arrange]\nlayout = \"rescue\"\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspaces_set_role_writes_the_full_map_on_first_set() {
+        let dir = std::env::temp_dir().join(format!("shm-wsset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        // Ohne [workspaces]: die ganze Map wird geschrieben (Blocker d).
+        std::fs::write(&path, "[[output]]\nname = \"DP-5\"\n").unwrap();
+        workspaces_set_role("left", &[11, 12], Some(path.clone())).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[workspaces]"), "{text}");
+        assert!(text.contains("left = [11, 12]"), "{text}");
+        // Die uebrigen Rollen der Vorgabe stehen dabei.
+        assert!(text.contains("main = [1, 2, 3, 4, 5, 6, 7, 8, 9]"), "{text}");
+        assert!(text.contains("right = [21, 22, 23]"), "{text}");
+        assert!(text.contains("internal = [31, 32, 33]"), "{text}");
+
+        // Vorhandene Rollen bleiben erhalten; nur die genannte Rolle aendert sich.
+        workspaces_set_role("left", &[13], Some(path.clone())).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("left = [13]"), "{text}");
+        assert!(text.contains("main = [1, 2, 3, 4, 5, 6, 7, 8, 9]"), "{text}");
+
+        // Ein Optionsfeld ist kein Rollenname (Blocker d).
+        let err = workspaces_set_role("enabled", &[1], Some(path.clone())).unwrap_err();
+        assert!(err.contains("Optionsfeld"), "{err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,9 +9,9 @@ mod error;
 mod server;
 mod wire;
 
-pub use backend::{Backend, Output, OutputPatch, OutputState, Status};
+pub use backend::{Backend, Output, OutputPatch, OutputState, Status, WorkspaceEntry, WorkspaceGroup};
 pub use client::Client;
-pub use error::Error;
+pub use error::{Error, WORKSPACES_DISABLED};
 pub use server::{Server, serve, serve_on};
 
 pub const BUS_NAME: &str = "org.hyprland.SmartMonitors1";

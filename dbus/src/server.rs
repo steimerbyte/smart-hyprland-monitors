@@ -72,6 +72,68 @@ impl Service {
         Ok(wire::status_to_dict(&self.backend.status()))
     }
 
+    // Workspace-Steuerung — alle hinter `workspaces.enabled`; ohne den Schalter
+    // antworten sie mit `Error::NotEnabled`.
+
+    fn list_workspaces(&self) -> Result<Dict, Error> {
+        check_enabled(&self.backend)?;
+        wire::workspaces_to_dict(&self.backend.list_workspaces()?)
+    }
+
+    async fn focus_workspace(
+        &self,
+        address: &str,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> Result<bool, Error> {
+        check_enabled(&self.backend)?;
+        let done = self.backend.focus_workspace(address)?;
+        emit(conn, SIGNAL_OUTPUTS_CHANGED).await?;
+        Ok(done)
+    }
+
+    async fn move_workspace(
+        &self,
+        address: &str,
+        monitor: &str,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> Result<bool, Error> {
+        check_enabled(&self.backend)?;
+        let done = self.backend.move_workspace(address, monitor)?;
+        emit(conn, SIGNAL_OUTPUTS_CHANGED).await?;
+        Ok(done)
+    }
+
+    async fn toggle_special_workspace(&self, #[zbus(connection)] conn: &zbus::Connection) -> Result<bool, Error> {
+        check_enabled(&self.backend)?;
+        let done = self.backend.toggle_special_workspace()?;
+        emit(conn, SIGNAL_OUTPUTS_CHANGED).await?;
+        Ok(done)
+    }
+
+    async fn rename_workspace(
+        &self,
+        address: &str,
+        name: &str,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> Result<bool, Error> {
+        check_enabled(&self.backend)?;
+        let done = self.backend.rename_workspace(address, name)?;
+        emit(conn, SIGNAL_OUTPUTS_CHANGED).await?;
+        Ok(done)
+    }
+
+    async fn set_role(
+        &self,
+        output: &str,
+        role: &str,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> Result<bool, Error> {
+        check_enabled(&self.backend)?;
+        let done = self.backend.set_role(output, role)?;
+        emit(conn, SIGNAL_CONFIG_CHANGED).await?;
+        Ok(done)
+    }
+
     #[zbus(signal)]
     async fn outputs_changed(emitter: &zbus::object_server::SignalEmitter<'_>)
     -> zbus::Result<()>;
@@ -84,6 +146,18 @@ impl Service {
 async fn emit(conn: &zbus::Connection, signal: &str) -> zbus::Result<()> {
     conn.emit_signal(None::<&str>, OBJECT_PATH, INTERFACE_NAME, signal, &())
         .await
+}
+
+/// Gate fuer die Workspace-Steuerung — **freie Funktion**, nicht Methode im
+/// `#[zbus::interface]`-Impl (Blocker f: zbus exportiert sonst jede Methode als
+/// D-Bus-`CheckEnabled`). Ohne `workspaces.enabled` antworten alle Workspace-Methoden
+/// mit `Error::NotEnabled`.
+fn check_enabled(backend: &Arc<dyn crate::backend::Backend>) -> Result<(), Error> {
+    if backend.status().workspaces_enabled {
+        Ok(())
+    } else {
+        Err(Error::NotEnabled(crate::WORKSPACES_DISABLED.to_string()))
+    }
 }
 
 /// Der registrierte Dienst. Lebt, solange der Daemon ihn braucht; `Drop` räumt ihn ab.

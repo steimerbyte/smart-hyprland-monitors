@@ -8,6 +8,8 @@ pub(crate) struct Chrome {
     pub(crate) window: gtk::ApplicationWindow,
     pub(crate) status: gtk::Label,
     pub(crate) list: gtk::ListBox,
+    /// Die Workspaces je Rolle — nur lesend (Scope b).
+    pub(crate) workspace_list: gtk::ListBox,
     pub(crate) area: gtk::DrawingArea,
     pub(crate) settings: gtk::Box,
     pub(crate) apply: gtk::Button,
@@ -66,8 +68,21 @@ pub(crate) fn build(app: &adw::Application) -> Chrome {
     let hint = gtk::Label::new(Some("Ziehen verschiebt den Ausgang."));
     hint.set_xalign(0.0);
     hint.add_css_class("dim-label");
+    // Die Workspace-Liste — nur lesend (Scope b), keine Editier-Widgets.
+    let workspace_list = gtk::ListBox::new();
+    workspace_list.add_css_class("navigation-sidebar");
+    let workspaces_label = gtk::Label::new(Some("Workspaces"));
+    workspaces_label.set_xalign(0.0);
+    workspaces_label.add_css_class("heading");
+    let workspace_scroll = gtk::ScrolledWindow::builder()
+        .child(&workspace_list)
+        .min_content_height(160)
+        .vexpand(true)
+        .build();
     left.append(&outputs_label);
     left.append(&list_scroll);
+    left.append(&workspaces_label);
+    left.append(&workspace_scroll);
     left.append(&area);
     left.append(&hint);
 
@@ -102,6 +117,7 @@ pub(crate) fn build(app: &adw::Application) -> Chrome {
         window,
         status,
         list,
+        workspace_list,
         area,
         settings,
         apply,

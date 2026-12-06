@@ -38,6 +38,26 @@ pub struct MonitorInfo {
     pub dpms: bool,
     #[serde(rename = "availableModes", default)]
     pub available_modes: Vec<String>,
+    /// Trägt der Ausgang Tastatur-/Zeigerfokus? (Workspace-Ansicht: `focused_output_only`)
+    #[serde(default)]
+    pub focused: bool,
+    /// Der aktive Workspace des Ausgangs. Fehlt er (ausgeschalteter Ausgang), ist er `None`.
+    #[serde(rename = "activeWorkspace", default)]
+    pub active_workspace: Option<ActiveWorkspace>,
+}
+
+/// Der aktive Workspace eines Ausgangs (`j/monitors[].activeWorkspace`).
+/// Ein Special-Workspace hat kein `id` — deshalb ist es optional.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ActiveWorkspace {
+    #[serde(default)]
+    pub id: Option<i32>,
+    #[serde(default)]
+    pub name: String,
+    /// Die Adresse (`addressableName()`) — auch bei umbenannten Workspaces die
+    /// verlässliche Kennung, im Gegensatz zu `name` (displayName).
+    #[serde(default)]
+    pub address: String,
 }
 
 /// Fehlt `dpmsStatus` (künftiges Hyprland), gilt der Ausgang als **an** — ein fehlendes Feld
@@ -61,9 +81,20 @@ pub struct ClientInfo {
 }
 
 /// Ein Workspace, wie ihn Hyprland meldet (`j/workspaces`).
+///
+/// Special-Workspaces haben **keine** `id` (Hyprland 0.57.2, `Commands.cpp`: `"id"` nur bei
+/// `numberedID()`), benannte normale Workspaces auch nicht. Darum ist `id` optional; die
+/// verlässliche Kennung ist `address` (`addressableName()`: „11", „Arbeit", „special:x").
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkspaceInfo {
-    pub id: i32,
+    #[serde(default)]
+    pub id: Option<i32>,
+    /// Die Adresse für Selector und Lua-Calls (`address` im JSON).
+    #[serde(default)]
+    pub address: String,
+    /// Workspace-Typ (`type` im JSON): „normal", „special".
+    #[serde(rename = "type", default)]
+    pub wtype: String,
     #[serde(default)]
     pub name: String,
     /// Der Name des Ausgangs, auf dem der Workspace liegt.
@@ -302,8 +333,10 @@ mod tests {
             "monitor":"DP-7","monitorID":2,"windows":0,"hasfullscreen":false,
             "ispersistent":true,"tiledLayout":"dwindle"}]"#;
         let parsed: Vec<WorkspaceInfo> = serde_json::from_str(workspaces).unwrap();
-        assert_eq!(parsed[0].id, 11);
+        assert_eq!(parsed[0].id, Some(11));
         assert_eq!(parsed[0].monitor, "DP-7");
+        assert_eq!(parsed[0].address, "11");
+        assert_eq!(parsed[0].wtype, "normal");
 
         let rules = r#"[{"workspaceString":"1","enabled":true,"monitor":"HDMI-A-1",
             "default":true,"persistent":true}]"#;
@@ -343,5 +376,35 @@ mod tests {
         assert!(monitor.available_modes.is_empty());
         assert!(!monitor.vrr);
         assert!(monitor.dpms, "fehlendes dpmsStatus heisst: an");
+    }
+
+    #[test]
+    fn monitor_info_reads_focused_and_active_workspace() {
+        let json = r#"{"id":2,"name":"DP-7","width":1920,"height":1080,"refreshRate":60.0,
+            "x":0,"y":0,"transform":0,"scale":1.0,"disabled":false,
+            "activeWorkspace":{"address":"11","id":11,"type":"normal","name":"11"},
+            "focused":true}"#;
+        let monitor: MonitorInfo = serde_json::from_str(json).unwrap();
+        assert!(monitor.focused);
+        assert_eq!(
+            monitor.active_workspace.as_ref().and_then(|w| w.id),
+            Some(11)
+        );
+    }
+
+    #[test]
+    fn active_workspace_may_lack_the_id() {
+        // Ein Special-Workspace hat keine Nummer: activeWorkspace {"address":"","type":"","name":""}.
+        let json = r#"{"id":4,"name":"eDP-1","width":1920,"height":1080,"refreshRate":60.0,
+            "x":0,"y":0,"transform":0,"scale":1.0,"disabled":false}"#;
+        let monitor: MonitorInfo = serde_json::from_str(json).unwrap();
+        assert!(monitor.active_workspace.is_none());
+        assert!(!monitor.focused);
+        let json = r#"{"id":4,"name":"eDP-1","width":1920,"height":1080,"refreshRate":60.0,
+            "x":0,"y":0,"transform":0,"scale":1.0,"disabled":true,
+            "activeWorkspace":{"address":"","type":"","name":""}}"#;
+        let monitor: MonitorInfo = serde_json::from_str(json).unwrap();
+        assert!(monitor.active_workspace.is_some());
+        assert_eq!(monitor.active_workspace.as_ref().unwrap().id, None);
     }
 }

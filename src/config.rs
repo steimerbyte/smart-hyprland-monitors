@@ -29,10 +29,12 @@ pub struct Config {
     pub workspaces: WorkspacesSection,
 }
 
-/// `[workspaces]` — welche Workspaces zu welcher Rolle gehoeren.
+/// `[workspaces]` — welche Workspaces zu welcher Rolle gehoeren, und ob die
+/// interaktive Steuerung (CLI, D-Bus, GUI) aktiv ist.
 ///
 /// ```toml
 /// [workspaces]
+/// enabled = false          # Vorgabe: aus
 /// main     = [1, 2, 3, 4, 5, 6, 7, 8, 9]
 /// left     = [11, 12, 13]
 /// right    = [21, 22, 23]
@@ -42,8 +44,28 @@ pub struct Config {
 /// Fehlt der Abschnitt, gilt dieselbe Nummerierung — damit laeuft ein Bestand ohne
 /// Aenderung. Weitere Rollen sind erlaubt; sie kommen in der Reihenfolge des
 /// Abschnitts (alphabetisch) in die Reihe nach `main`, `left`, `right`.
+///
+/// `enabled` schaltet nur die *interaktiven* Features ab (CLI, D-Bus, GUI). Die
+/// Zuordnung aus 0.5.0 laeuft unabhängig davon weiter — sie ist die Reparatur des
+/// Re-Enumerations-Falls, kein Komfort-Feature.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct WorkspacesSection {
+    /// Die interaktive Steuerung — Vorgabe: aus.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Leere Workspaces (ohne Fenster) ausblenden — Vorgabe: an.
+    #[serde(default)]
+    pub hide_empty_workspaces: Option<bool>,
+    /// Labels nur bei belegten Workspaces und beim aktiven — Vorgabe: an.
+    #[serde(default)]
+    pub labels_only_when_occupied: Option<bool>,
+    /// Maximale Zeichenzahl fuer nicht-numerische Labels — 0 = unbegrenzt.
+    #[serde(default)]
+    pub max_label_chars: Option<usize>,
+    /// Nur der fokussierte Ausgang hebt seinen aktiven Workspace hervor — Vorgabe: an.
+    #[serde(default)]
+    pub focused_output_only: Option<bool>,
+    /// Rolle -> Workspaces. Alles, was kein benanntes Feld ist, gehoert hierher.
     #[serde(flatten)]
     pub roles: BTreeMap<String, Vec<i32>>,
 }
@@ -57,6 +79,34 @@ impl WorkspacesSection {
             ("right".to_string(), vec![21, 22, 23]),
             ("internal".to_string(), vec![31, 32, 33]),
         ])
+    }
+
+    /// Ist die interaktive Steuerung aktiv? Ohne Abschnitt: nein.
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(false)
+    }
+
+    /// Leere Workspaces ausblenden — Vorgabe: **aus** (0.6.0).
+    ///
+    /// Der Zweck der Nummerierung ist, auch leere Workspaces anwaehlen zu koennen;
+    /// `hide_empty_workspaces = true` blendet sie aus und macht sie unwaehlbar.
+    pub fn hide_empty_workspaces(&self) -> bool {
+        self.hide_empty_workspaces.unwrap_or(false)
+    }
+
+    /// Labels nur bei belegten Workspaces und beim aktiven — Vorgabe: an.
+    pub fn labels_only_when_occupied(&self) -> bool {
+        self.labels_only_when_occupied.unwrap_or(true)
+    }
+
+    /// Maximale Zeichenzahl fuer nicht-numerische Labels — 0 = unbegrenzt.
+    pub fn max_label_chars(&self) -> usize {
+        self.max_label_chars.unwrap_or(0)
+    }
+
+    /// Nur der fokussierte Ausgang hebt seinen aktiven Workspace hervor — Vorgabe: an.
+    pub fn focused_output_only(&self) -> bool {
+        self.focused_output_only.unwrap_or(true)
     }
 
     /// Rolle -> Workspaces. Ohne Abschnitt gilt die Vorgabe.
@@ -79,10 +129,16 @@ impl WorkspacesSection {
         self.map().keys().cloned().collect()
     }
 
-    /// Die Nummern muessen positiv sein und darf keine Rolle doppelt beanspruchen.
+    /// Die Nummern muessen positiv sein, darf keine Rolle doppelt beanspruchen und
+    /// kein benanntes Feld (`enabled` etc.) als Rollenname vorkommen.
     pub fn validate(&self) -> Result<(), String> {
         let mut seen: BTreeMap<i32, &str> = BTreeMap::new();
         for (role, numbers) in &self.roles {
+            if WORKSPACE_OPTIONS.contains(&role.as_str()) {
+                return Err(format!(
+                    "workspaces.{role}: \"{role}\" ist ein Optionsfeld, kein Rollenname"
+                ));
+            }
             for number in numbers {
                 if *number <= 0 {
                     return Err(format!(
@@ -99,6 +155,16 @@ impl WorkspacesSection {
         Ok(())
     }
 }
+
+/// Die benannten Felder von `[workspaces]` — sie duerfen **nicht** als Rollenname
+/// vorkommen (sonst waere `enabled = [7]` ein Gueltigkeitsbruch).
+pub const WORKSPACE_OPTIONS: &[&str] = &[
+    "enabled",
+    "hide_empty_workspaces",
+    "labels_only_when_occupied",
+    "max_label_chars",
+    "focused_output_only",
+];
 
 /// `[arrange]` — welches Layout gilt.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]

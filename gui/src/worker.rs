@@ -22,6 +22,8 @@ pub enum Event {
     Busy(bool),
     /// Neuer Stand aus `shmd`.
     State { outputs: Vec<Output>, status: Option<Status> },
+    /// Die Workspaces je Rolle (nur lesend, Scope b).
+    Workspaces(Vec<crate::model::Group>),
     /// Hinweis für die Statuszeile.
     Message(String),
     /// Fehlertext für die Statuszeile.
@@ -79,6 +81,7 @@ pub fn spawn(client: Client) -> (async_channel::Sender<Cmd>, async_channel::Rece
                         outputs: controller.outputs.clone(),
                         status: controller.status.clone(),
                     });
+                    let _ = ev_tx.send_blocking(Event::Workspaces(controller.workspaces.clone()));
                     if let Some(note) = note {
                         let _ = ev_tx.send_blocking(Event::Message(note));
                     }

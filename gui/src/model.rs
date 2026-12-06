@@ -235,16 +235,92 @@ fn as_position(v: Value<'static>) -> Option<(i32, i32)> {
 }
 
 /// Ein `a{sv}`-Dict als Feld-Map lesen.
+///
+/// Die Werte stehen in einer Variante (`v`): sie werden hier als `OwnedValue`
+/// belassen, damit `val` sie per `Value::from` wieder auspacken kann — die GUI
+/// dekodiert tiefer verschachtelte Dicts (z. B. `current`) über dasselbe Helper.
 pub fn dict_to_map(d: &Dict<'_, '_>) -> HashMap<String, OwnedValue> {
     d.iter()
         .filter_map(|(k, v)| {
+            // keys koennen selbst in einer Variante stecken (bei verschachtelten
+            // Dicts); sonst ist ihr Typ der String.
             let key = match k {
                 Value::Str(s) => s.to_string(),
+                Value::Value(inner) => match inner.as_ref() {
+                    Value::Str(s) => s.to_string(),
+                    _ => return None,
+                },
                 _ => return None,
             };
             Some((key, OwnedValue::try_from(v.clone()).ok()?))
         })
         .collect()
+}
+
+/// Ein Workspace in der GUI-Ansicht (`ListWorkspaces`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workspace {
+    /// Die Adresse: eine Nummer („11"), ein Name („Arbeit") oder „special:x".
+    pub address: String,
+    pub label: String,
+    pub active: bool,
+    pub occupied: bool,
+    pub windows: u32,
+}
+
+/// Die Workspaces eines Ausgangs, nach seiner Rolle gruppiert.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub role: String,
+    pub output: String,
+    pub workspaces: Vec<Workspace>,
+}
+
+/// `ListWorkspaces` dekodieren: Rolle -> {output, workspaces: av}.
+///
+/// Das Wire-Format ist `a{sv}`: jeder Wert steht in einer Variante. Die Dekodierung
+/// packt deshalb jede Variante aus, bevor sie ein Dict oder eine Liste erwartet.
+pub fn groups_from_dict(
+    raw: &HashMap<String, OwnedValue>,
+) -> Result<Vec<Group>, String> {
+    let mut groups: Vec<(u32, Group)> = Vec::new();
+    for (role, entry) in raw {
+        let plain_v = plain(Value::from(entry.clone()));
+        let map = match plain_v {
+            Value::Dict(d) => dict_to_map(&d),
+            _ => return Err(format!("Rolle {role:?} ist kein Dict")),
+        };
+        let output = val(&map, "output").and_then(as_str).unwrap_or_default();
+        // Blocker g: die Anzeigereihenfolge steht im `order`-Feld, nicht im
+        // Wörterbuch (das ein HashMap ist).
+        let order = val(&map, "order").and_then(as_f64).unwrap_or(u32::MAX as f64) as u32;
+        let workspaces = match val(&map, "workspaces").map(plain) {
+            Some(Value::Array(array)) => array
+                .iter()
+                .filter_map(|item| {
+                    let map = match plain(item.clone()) {
+                        Value::Dict(d) => dict_to_map(&d),
+                        _ => return None,
+                    };
+                    Some(Workspace {
+                        address: val(&map, "address").and_then(as_str).unwrap_or_default(),
+                        label: val(&map, "label").and_then(as_str).unwrap_or_default(),
+                        active: val(&map, "active").and_then(as_bool).unwrap_or(false),
+                        occupied: val(&map, "occupied").and_then(as_bool).unwrap_or(false),
+                        windows: val(&map, "windows").and_then(as_f64).unwrap_or(0.0) as u32,
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        groups.push((order, Group {
+            role: role.clone(),
+            output,
+            workspaces,
+        }));
+    }
+    groups.sort_by_key(|(order, _)| *order);
+    Ok(groups.into_iter().map(|(_, group)| group).collect())
 }
 
 #[cfg(test)]
@@ -297,5 +373,67 @@ mod tests {
     fn missing_fields_are_not_mismatches() {
         let o = output(Fields::default(), Fields::default());
         assert!(o.mismatches().is_empty());
+    }
+
+    #[test]
+    fn groups_from_dict_decodes_the_contract_shape() {
+        let dict_entry = |fields: &[(&str, OwnedValue)]| -> HashMap<String, OwnedValue> {
+            fields
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect()
+        };
+        let entry = dict_entry(&[
+            ("address", OwnedValue::from(zbus::zvariant::Str::from("1"))),
+            ("label", OwnedValue::from(zbus::zvariant::Str::from("1"))),
+            ("active", OwnedValue::from(true)),
+            ("occupied", OwnedValue::from(true)),
+            ("windows", OwnedValue::from(2u32)),
+        ]);
+        let group = dict_entry(&[
+            ("output", OwnedValue::from(zbus::zvariant::Str::from("DP-5"))),
+            (
+                "workspaces",
+                OwnedValue::try_from(Value::Array(
+                    vec![Value::Dict(
+                        entry
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    Value::Str(zbus::zvariant::Str::from(k.clone())),
+                                    Value::from(v.clone()),
+                                )
+                            })
+                            .collect::<HashMap<_, _>>()
+                            .into(),
+                    )]
+                    .into(),
+                ))
+                .ok()
+                .unwrap(),
+            ),
+        ]);
+        let raw: HashMap<String, OwnedValue> =
+            HashMap::from([("main".into(), OwnedValue::try_from(Value::Dict(
+                group
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            Value::Str(zbus::zvariant::Str::from(k.clone())),
+                            Value::Value(Box::new(Value::from(v.clone()))),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>()
+                    .into(),
+            )).ok().unwrap())]);
+        let groups = groups_from_dict(&raw).expect("decode");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].role, "main");
+        assert_eq!(groups[0].output, "DP-5");
+        assert_eq!(groups[0].workspaces.len(), 1);
+        let w = &groups[0].workspaces[0];
+        assert_eq!(w.address, "1");
+        assert_eq!(w.label, "1");
+        assert!(w.active && w.occupied && w.windows == 2);
     }
 }

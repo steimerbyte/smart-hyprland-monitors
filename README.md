@@ -15,12 +15,12 @@ Prüfungen und der Rückweg stehen in `M2-M6-BERICHT.md`, die Belege aus der Mac
 
 ```sh
 cargo build          # ohne Root, ohne C-Compiler; libwayland wird per dlopen geladen
-cargo test           # 99 Unit-Tests; dazu dbus/ 15, lid/ 8, gui/ 6
+cargo test           # 143 Unit-Tests; dazu dbus/ 20, lid/ 8, gui/ 7
 sh tests/integration.sh   # Integrationstest gegen einen virtuellen Ausgang
 ```
 
 Abhängigkeiten: `wayland-client`, `wayland-protocols-wlr` (Feature `client`), `serde`,
-`serde_json`, `toml`.
+`serde_json`, `toml`, `libc` (flock via FFI).
 
 ## Binaries
 
@@ -28,7 +28,7 @@ Abhängigkeiten: `wayland-client`, `wayland-protocols-wlr` (Feature `client`), `
 |---|---|
 | `shm` | CLI: `status`, `apply`, `set`, `reload` — über D-Bus, wenn `shmd` läuft |
 | `shmd` | Daemon (identisch zu `shm daemon`) |
-| `shm-gui` | GTK4-GUI: Anordnungs-Canvas, Einstellungen je Ausgang, Deckel-Policy |
+| `shm-gui` | GTK4-GUI: Anordnungs-Canvas, Einstellungen je Ausgang, Deckel-Policy, Workspace-Liste (nur lesend) |
 | `shm-spike` | M0-Spike (`list`, `probe`) auf derselben Bibliothek |
 
 ## Betrieb
@@ -83,10 +83,15 @@ policy = "suspend"         # "suspend" | "ignore" | "lock-suspend"
 only_without_external = true
 
 [workspaces]
+enabled            = true       # Workspace-Steuerung (Standard: false)
 main     = [1, 2, 3, 4, 5, 6, 7, 8, 9]
 left     = [11, 12, 13]
 right    = [21, 22, 23]
 internal = [31, 32, 33]
+hide_empty_workspaces    = false  # leere Workspaces bleiben sichtbar (Standard: false)
+labels_only_when_occupied = true  # Labels nur bei belegten/aktiven (Standard: true)
+max_label_chars          = 0      # 0 = unbegrenzt (Standard: 0)
+focused_output_only      = true   # nur der fokussierte Ausgang hebt den aktiven hervor (Standard: true)
 
 [[output]]
 make = "LG Electronics"
@@ -143,6 +148,26 @@ Die Nummerierung kommt aus `[workspaces]`. Fehlt der Abschnitt, gilt dieselbe Vo
 unverändert. Ein Workspace darf nur zu einer Rolle gehören; die Rollen selbst dürfen
 beliebig benannt sein.
 
+**Die Workspace-Steuerung (`shm workspaces`, `shm workspace`).** Ab 0.6.0 steht über D-Bus
+und CLI eine interaktive Workspace-Steuerung zur Verfügung — **nur mit `enabled = true`**
+im `[workspaces]`-Abschnitt. Ohne den Schalter antworten alle Workspace-Methoden mit
+`NotEnabled`, und `shm workspaces` zeigt eine leere Liste. Die Zuordnung Rolle → Workspace
+läuft **unabhängig davon** weiter (Abschnitt oben).
+
+`shm workspace <id>` nimmt die **Adresse** des Workspaces — das Hyprland-Feld `address`:
+für nummerierte Workspaces die Nummer, auch nach dem Umbenennen (der Name ist dann nur
+die Anzeige), für benannte Workspaces der Name, für Special-Workspaces `special:x`.
+`shm workspace move <id> <monitor>` verschiebt zur Laufzeit; **der Daemon zieht den
+Workspace zurück**, solange die
+Rollen-Zuordnung gilt. Haltbar wird eine Verschiebung erst über
+`shm workspaces set <rolle> <ids…>`, das die Config schreibt und den Daemon neu lädt.
+
+**Rueckweg auf 0.5.0.** Wer die Workspace-Steuerung wieder entfernen will: die Config
+vorher sichern (`cp config.toml config.toml.bak`), dann den **ganzen** `[workspaces]`-
+Abschnitt entfernen — `enabled = false` allein reicht **nicht**, denn der Abschnitt
+selbst ist 0.5.0 unbekannt und die Config liesse sich sonst nicht mehr laden. Danach die
+0.5.0-Binaries zurücksetzen.
+
 **N+1 — ein weiterer Monitor kommt mit.** Ein Ausgang **ohne** passende Regel bekommt
 automatisch eine Rolle (die nächste freie in der Reihe), eine **Position am rechten Rand
 des Verbunds**, den bevorzugten Modus und Scale 1. Er ist damit benutzbar, ohne dass eine
@@ -169,6 +194,13 @@ shm rescue                     # Rettungsmodus: alle Ausgaenge an, preferred, Sc
 shm rescue --json              # dasselbe maschinenlesbar (Ausgaenge, Zielwerte, Abweichung)
 shm doctor                     # Sammelpruefung (auch --json)
 shmd                           # Daemon
+
+# Workspace-Steuerung (erst mit [workspaces] enabled = true)
+shm workspaces                 # Workspaces je Rolle und Ausgang listen
+shm workspaces set left 11 12  # Nummern der Rolle in der Config setzen (haltbar)
+shm workspace 11               # auf den Workspace wechseln (Adresse: Nummer, Name, special:x)
+shm workspace move 11 DP-7     # zur Laufzeit verschieben — der Daemon zieht ihn zurueck
+shm workspace special          # den Special-Workspace des fokussierten Ausgangs umschalten
 ```
 
 Gemeinsame Schalter: `--config PATH`, `--state PATH`, `--bind-version N`,

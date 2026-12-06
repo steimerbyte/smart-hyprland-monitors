@@ -94,7 +94,51 @@ impl dbus::Backend for Mock {
             version: "0.1.0-mock".to_string(),
             lid_policy: "suspend".to_string(),
             lid_only_without_external: true,
+            workspaces_enabled: true,
         }
+    }
+
+    fn list_workspaces(&self) -> Result<Vec<dbus::WorkspaceGroup>, dbus::Error> {
+        Ok(vec![dbus::WorkspaceGroup {
+            role: "main".to_string(),
+            output: "DP-5".to_string(),
+            workspaces: vec![
+                dbus::WorkspaceEntry {
+                    address: "1".to_string(),
+                    label: "1".to_string(),
+                    active: true,
+                    occupied: true,
+                    windows: 2,
+                },
+                dbus::WorkspaceEntry {
+                    address: "2".to_string(),
+                    label: String::new(),
+                    active: false,
+                    occupied: false,
+                    windows: 0,
+                },
+            ],
+        }])
+    }
+
+    fn focus_workspace(&self, _address: &str) -> Result<bool, dbus::Error> {
+        Ok(true)
+    }
+
+    fn move_workspace(&self, _address: &str, _monitor: &str) -> Result<bool, dbus::Error> {
+        Ok(true)
+    }
+
+    fn toggle_special_workspace(&self) -> Result<bool, dbus::Error> {
+        Ok(true)
+    }
+
+    fn rename_workspace(&self, _address: &str, _name: &str) -> Result<bool, dbus::Error> {
+        Ok(true)
+    }
+
+    fn set_role(&self, _output: &str, _role: &str) -> Result<bool, dbus::Error> {
+        Ok(true)
     }
 }
 

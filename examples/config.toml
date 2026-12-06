@@ -16,10 +16,17 @@ layout = "docked"
 # Ohne diesen Abschnitt gilt dieselbe Nummerierung (1..9 / 11..13 / 21..23 / 31..33).
 # Weitere Rollen sind erlaubt; sie kommen in der Reihe nach main, left, right.
 [workspaces]
+# Workspace-Steuerung (shm workspaces / shm workspace) — nur mit enabled = true.
+enabled            = true
 main     = [1, 2, 3, 4, 5, 6, 7, 8, 9]
 left     = [11, 12, 13]
 right    = [21, 22, 23]
 internal = [31, 32, 33]
+# Optionen der Anzeige (alle mit Vorgabe in Klammern):
+hide_empty_workspaces    = false  # leere Workspaces ausblenden (Vorgabe: false)
+labels_only_when_occupied = true  # Labels nur bei belegten/aktiven (Vorgabe: true)
+max_label_chars          = 0      # Zeichenlimit fuer nicht-numerische Labels (Vorgabe: 0)
+focused_output_only      = true   # nur der fokussierte Ausgang hebt den aktiven hervor (Vorgabe: true)
 
 [[output]]
 # Links aussen, hochkant. `role` ordnet den Ausgang einer Rolle zu — die Zuordnung

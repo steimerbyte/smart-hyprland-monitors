@@ -11,6 +11,8 @@ pub struct Controller {
     client: Client,
     pub outputs: Vec<Output>,
     pub status: Option<Status>,
+    /// Die Workspaces je Rolle (nur lesend, Scope b).
+    pub workspaces: Vec<crate::model::Group>,
 }
 
 impl Controller {
@@ -19,6 +21,7 @@ impl Controller {
             client,
             outputs: Vec::new(),
             status: None,
+            workspaces: Vec::new(),
         }
     }
 
@@ -29,6 +32,8 @@ impl Controller {
     pub fn refresh(&mut self) -> Result<()> {
         self.outputs = self.client.list_outputs()?;
         self.status = Some(self.client.status()?);
+        // Nur lesend (Scope b): die Workspace-Liste ist Anzeige, kein Editierpfad.
+        self.workspaces = self.client.list_workspaces().unwrap_or_default();
         Ok(())
     }
 

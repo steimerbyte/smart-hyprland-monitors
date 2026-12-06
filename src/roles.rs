@@ -352,21 +352,28 @@ pub fn sync_workspaces(ipc: &Ipc, targets: &BTreeMap<String, String>) -> Result<
     }
 
     // 2. Die vorhandenen Workspaces nachziehen.
+    //
+    // Die Zuordnung steht auf Nummern (`targets`). Ein Special-Workspace hat keine Nummer
+    // und ist damit nie gemeint; ein benannter normaler Workspace hat keine Nummer, die im
+    // `[workspaces]`-Verzeichnis stünde — beide werden übersprungen. `id` bleibt die
+    // Quelle, weil die Nummerierung nur aus Nummern besteht; `address` ist für Nummern
+    // gleichwertig („11" == id 11).
     let workspaces = ipc.workspaces()?;
     for workspace in &workspaces {
-        let Some(target) = targets.get(&workspace.id.to_string()) else {
+        let Some(id) = workspace.id else { continue };
+        let Some(target) = targets.get(&id.to_string()) else {
             continue;
         };
         if workspace.monitor == *target {
             continue;
         }
-        let reply = ipc.dispatch(&workspace_move_call(&workspace.id.to_string(), target))?;
+        let reply = ipc.dispatch(&workspace_move_call(&id.to_string(), target))?;
         if reply.trim_start().starts_with("warning") {
             // "Workspace not found" — der Workspace ist zwischenzeitlich weg.
-            report.missing.push(workspace.id.to_string());
+            report.missing.push(id.to_string());
             continue;
         }
-        report.moved.push((workspace.id.to_string(), target.clone()));
+        report.moved.push((id.to_string(), target.clone()));
     }
     Ok(report)
 }

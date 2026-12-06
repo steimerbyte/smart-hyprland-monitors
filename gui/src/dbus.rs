@@ -20,6 +20,8 @@ pub struct Status {
     pub version: String,
     pub lid_policy: String,
     pub lid_only_without_external: bool,
+    /// Ist die Workspace-Steuerung im Daemon aktiv?
+    pub workspaces_enabled: bool,
 }
 
 #[derive(Clone)]
@@ -77,6 +79,13 @@ impl Client {
             .context("SetLidPolicy")
     }
 
+    /// `ListWorkspaces` — die Workspaces je Rolle (nur lesend, Scope b).
+    pub fn list_workspaces(&self) -> Result<Vec<crate::model::Group>> {
+        let raw: HashMap<String, OwnedValue> =
+            self.proxy.call("ListWorkspaces", &()).context("ListWorkspaces")?;
+        crate::model::groups_from_dict(&raw).map_err(anyhow::Error::msg)
+    }
+
     pub fn status(&self) -> Result<Status> {
         let raw: HashMap<String, OwnedValue> =
             self.proxy.call("GetStatus", &()).context("GetStatus")?;
@@ -90,11 +99,14 @@ impl Client {
                 Some(zbus::zvariant::Value::Bool(true))
             )
         };
+        // Blocker h: `workspacesEnabled` ist optional — ein 0.5.0-Daemon kennt das
+        // Feld nicht. Fehlt es, gilt die Steuerung als aus.
         Ok(Status {
             manager: s("manager"),
             version: s("version"),
             lid_policy: s("lidPolicy"),
             lid_only_without_external: b("lidOnlyWithoutExternal"),
+            workspaces_enabled: b("workspacesEnabled"),
             other_manager: matches!(
                 raw.get("otherManager").map(|v| zbus::zvariant::Value::from(v.clone())),
                 Some(zbus::zvariant::Value::Bool(true))

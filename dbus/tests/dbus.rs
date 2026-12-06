@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use shm_dbus::{Backend, Client, Error, Output, OutputPatch, OutputState, Status, serve_on};
+use shm_dbus::{
+    Backend, Client, Error, Output, OutputPatch, OutputState, Status, WorkspaceEntry,
+    WorkspaceGroup, serve_on,
+};
 use zbus::blocking::Proxy;
 use zbus::blocking::proxy::SignalIterator;
 use zbus::zvariant::{OwnedValue, Value};
@@ -102,6 +105,12 @@ enum Call {
     Undo,
     Reload,
     SetLidPolicy(String, bool),
+    ListWorkspaces,
+    FocusWorkspace(String),
+    MoveWorkspace(String, String),
+    ToggleSpecialWorkspace,
+    RenameWorkspace(String, String),
+    SetRole(String, String),
 }
 
 struct Mock {
@@ -109,11 +118,30 @@ struct Mock {
     calls: Mutex<Vec<Call>>,
     status: Status,
     undo: Vec<String>,
+    workspaces: Mutex<Vec<WorkspaceGroup>>,
 }
 
 impl Mock {
     fn new() -> Arc<Mock> {
         Self::with_undo(vec!["DP-5: enabled=true mode=1920x1080".to_string()])
+    }
+
+    /// Der Mock mit aktivierter Workspace-Steuerung.
+    fn with_workspaces(enabled: bool) -> Arc<Mock> {
+        Arc::new(Mock {
+            outputs: Mutex::new(fixture()),
+            calls: Mutex::new(Vec::new()),
+            undo: vec!["DP-5: enabled=true mode=1920x1080".to_string()],
+            status: Status {
+                manager: "shmd".into(),
+                other_manager: false,
+                version: "0.1.0".into(),
+                lid_policy: "suspend".into(),
+                lid_only_without_external: true,
+                workspaces_enabled: enabled,
+            },
+            workspaces: Mutex::new(fixture_workspaces()),
+        })
     }
 
     fn with_undo(undo: Vec<String>) -> Arc<Mock> {
@@ -127,7 +155,9 @@ impl Mock {
                 version: "0.1.0".into(),
                 lid_policy: "suspend".into(),
                 lid_only_without_external: true,
+                workspaces_enabled: false,
             },
+            workspaces: Mutex::new(fixture_workspaces()),
         })
     }
 
@@ -216,6 +246,48 @@ impl Backend for Mock {
     fn status(&self) -> Status {
         self.status.clone()
     }
+
+    fn list_workspaces(&self) -> Result<Vec<WorkspaceGroup>, Error> {
+        self.calls.lock().unwrap().push(Call::ListWorkspaces);
+        Ok(self.workspaces.lock().unwrap().clone())
+    }
+
+    fn focus_workspace(&self, address: &str) -> Result<bool, Error> {
+        self.calls.lock().unwrap().push(Call::FocusWorkspace(address.into()));
+        Ok(true)
+    }
+
+    fn move_workspace(&self, address: &str, monitor: &str) -> Result<bool, Error> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::MoveWorkspace(address.into(), monitor.into()));
+        Ok(true)
+    }
+
+    fn toggle_special_workspace(&self) -> Result<bool, Error> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::ToggleSpecialWorkspace);
+        Ok(true)
+    }
+
+    fn rename_workspace(&self, address: &str, name: &str) -> Result<bool, Error> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::RenameWorkspace(address.into(), name.into()));
+        Ok(true)
+    }
+
+    fn set_role(&self, output: &str, role: &str) -> Result<bool, Error> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::SetRole(output.into(), role.into()));
+        Ok(true)
+    }
 }
 
 /// `DP-5` will Position `0x0`, Transformation `90` und 60 Hz, real anliegend sind
@@ -271,6 +343,38 @@ fn fixture() -> Vec<Output> {
                 transform: "normal".into(),
                 vrr: false,
             },
+        },
+    ]
+}
+
+/// Zwei Gruppen: `main` auf DP-5 mit zwei Workspaces, `left` auf eDP-1 ohne.
+/// Die Reihenfolge ist `main`, `left` — so liefert sie der Daemon (Blocker g).
+fn fixture_workspaces() -> Vec<WorkspaceGroup> {
+    vec![
+        WorkspaceGroup {
+            role: "main".into(),
+            output: "DP-5".into(),
+            workspaces: vec![
+                WorkspaceEntry {
+                    address: "1".into(),
+                    label: "1".into(),
+                    active: true,
+                    occupied: true,
+                    windows: 2,
+                },
+                WorkspaceEntry {
+                    address: "2".into(),
+                    label: String::new(),
+                    active: false,
+                    occupied: false,
+                    windows: 0,
+                },
+            ],
+        },
+        WorkspaceGroup {
+            role: "left".into(),
+            output: "eDP-1".into(),
+            workspaces: vec![],
         },
     ]
 }
@@ -509,12 +613,19 @@ fn get_status_returns_the_contract_dict() {
             version: "0.1.0".into(),
             lid_policy: "suspend".into(),
             lid_only_without_external: true,
+            workspaces_enabled: false,
         }
     );
 
     let raw: Dict = bus.raw_proxy().call("GetStatus", &()).expect("GetStatus");
     assert_eq!(raw_str(&raw, "manager"), "shmd");
     assert_eq!(raw_str(&raw, "version"), "0.1.0");
+    // `workspacesEnabled` ist optional (Blocker h) — der 0.5.0-Daemon kennt es nicht;
+    // ein fehlendes Feld dekodiert als `false`, ohne den Aufruf scheitern zu lassen.
+    assert!(
+        raw.contains_key("workspacesEnabled"),
+        "GetStatus nennt den Schalter"
+    );
 }
 
 #[test]
@@ -618,6 +729,12 @@ fn introspection_lists_the_contract_members() {
         "Reload",
         "SetLidPolicy",
         "GetStatus",
+        "ListWorkspaces",
+        "FocusWorkspace",
+        "MoveWorkspace",
+        "ToggleSpecialWorkspace",
+        "RenameWorkspace",
+        "SetRole",
         "OutputsChanged",
         "ConfigChanged",
     ] {
@@ -627,4 +744,188 @@ fn introspection_lists_the_contract_members() {
         );
     }
     assert!(xml.contains(shm_dbus::INTERFACE_NAME));
+    // Blocker f: `check_enabled` ist eine freie Funktion, keine Methode — sie darf
+    // nicht als `CheckEnabled` in der Introspection tauchen.
+    assert!(
+        !xml.contains("CheckEnabled"),
+        "check_enabled ist keine Methode:\n{xml}"
+    );
+}
+
+#[test]
+fn workspace_methods_without_the_switch_are_the_not_enabled_error() {
+    let bus = PrivateBus::start();
+    // Der Mock hat `workspaces_enabled = false` — jede Workspace-Methode muss
+    // mit `NotEnabled` antworten, ohne das Backend zu fragen.
+    let backend = Mock::new();
+    let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
+
+    // Jede Methode mit ihren Argumenten — die Form passt zum Server (z. B. `FocusWorkspace(u32)`).
+    let err = bus
+        .raw_proxy()
+        .call::<_, _, OwnedValue>("ListWorkspaces", &())
+        .expect_err("ohne Schalter muss die Methode scheitern");
+    assert_eq!(
+        method_error_name(&err),
+        "org.hyprland.SmartMonitors1.Error.NotEnabled",
+        "{err}"
+    );
+    let err = bus
+        .raw_proxy()
+        .call::<_, _, OwnedValue>("FocusWorkspace", &("11",))
+        .expect_err("ohne Schalter muss die Methode scheitern");
+    assert_eq!(
+        method_error_name(&err),
+        "org.hyprland.SmartMonitors1.Error.NotEnabled",
+        "{err}"
+    );
+    let err = bus
+        .raw_proxy()
+        .call::<_, _, OwnedValue>("MoveWorkspace", &("11", "eDP-1"))
+        .expect_err("ohne Schalter muss die Methode scheitern");
+    assert_eq!(
+        method_error_name(&err),
+        "org.hyprland.SmartMonitors1.Error.NotEnabled",
+        "{err}"
+    );
+    let err = bus
+        .raw_proxy()
+        .call::<_, _, OwnedValue>("ToggleSpecialWorkspace", &())
+        .expect_err("ohne Schalter muss die Methode scheitern");
+    assert_eq!(
+        method_error_name(&err),
+        "org.hyprland.SmartMonitors1.Error.NotEnabled",
+        "{err}"
+    );
+    let err = bus
+        .raw_proxy()
+        .call::<_, _, OwnedValue>("RenameWorkspace", &("11", "x"))
+        .expect_err("ohne Schalter muss die Methode scheitern");
+    assert_eq!(
+        method_error_name(&err),
+        "org.hyprland.SmartMonitors1.Error.NotEnabled",
+        "{err}"
+    );
+    let err = bus
+        .raw_proxy()
+        .call::<_, _, OwnedValue>("SetRole", &("DP-5", "left"))
+        .expect_err("ohne Schalter muss die Methode scheitern");
+    assert_eq!(
+        method_error_name(&err),
+        "org.hyprland.SmartMonitors1.Error.NotEnabled",
+        "{err}"
+    );
+    assert!(
+        backend.calls().is_empty(),
+        "das Backend darf nicht gefragt werden: {:?}",
+        backend.calls()
+    );
+}
+
+#[test]
+fn list_workspaces_round_trips_the_groups() {
+    let bus = PrivateBus::start();
+    let backend = Mock::with_workspaces(true);
+    let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    // Die Decodierung sortiert die Gruppen nach `order` — main bleibt vor left.
+    let groups = client.list_workspaces().expect("ListWorkspaces");
+    assert_eq!(groups, fixture_workspaces());
+    // Wire: Rolle -> {output, order, workspaces: av}.
+    let raw: Dict = bus.raw_proxy().call("ListWorkspaces", &()).expect("ListWorkspaces");
+    assert_eq!(raw.len(), 2);
+    let main = raw_dict(&raw, "main");
+    assert_eq!(raw_str(&main, "output"), "DP-5");
+    // `order` traegt die Anzeigereihenfolge (Blocker g).
+    let order = main.get("order").map(|v| match unwrap_variant(v) {
+        Value::U32(n) => *n,
+        other => panic!("order ist keine Zahl: {other:?}"),
+    });
+    assert_eq!(order, Some(0), "main hat order 0");
+    let list = match main.get("workspaces") {
+        Some(v) => match unwrap_variant(v) {
+            Value::Array(a) => a,
+            other => panic!("workspaces ist keine Liste: {other:?}"),
+        },
+        None => panic!("workspaces fehlt"),
+    };
+    assert_eq!(list.len(), 2);
+    let first = match unwrap_variant(&list[0]) {
+        Value::Dict(d) => d,
+        other => panic!("Erster Workspace ist kein Dict: {other:?}"),
+    };
+    let first = first
+        .iter()
+        .map(|(k, v)| {
+            let Value::Str(k) = k else { panic!("non-string key") };
+            (k.to_string(), OwnedValue::try_from(v.clone()).expect("owned"))
+        })
+        .collect::<Dict>();
+    assert_eq!(raw_str(&first, "address"), "1");
+    assert_eq!(raw_str(&first, "label"), "1");
+    let windows = first.get("windows").map(|v| match unwrap_variant(v) {
+        Value::U32(n) => *n,
+        other => panic!("windows ist keine Zahl: {other:?}"),
+    });
+    assert_eq!(windows, Some(2));
+}
+
+#[test]
+fn workspace_actions_reach_the_backend() {
+    let bus = PrivateBus::start();
+    let backend = Mock::with_workspaces(true);
+    let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    // Adresse, nicht Nummer: benannte Workspaces haben keine Hyprland-ID.
+    assert!(client.focus_workspace("11").expect("FocusWorkspace"));
+    assert!(client.move_workspace("11", "eDP-1").expect("MoveWorkspace"));
+    assert!(client.toggle_special_workspace().expect("ToggleSpecialWorkspace"));
+    assert!(client.rename_workspace("11", "Arbeit").expect("RenameWorkspace"));
+    assert!(client.set_role("DP-5", "left").expect("SetRole"));
+
+    assert_eq!(
+        backend.calls(),
+        vec![
+            Call::FocusWorkspace("11".into()),
+            Call::MoveWorkspace("11".into(), "eDP-1".into()),
+            Call::ToggleSpecialWorkspace,
+            Call::RenameWorkspace("11".into(), "Arbeit".into()),
+            Call::SetRole("DP-5".into(), "left".into()),
+        ]
+    );
+}
+
+#[test]
+fn set_role_reports_success_even_when_the_reconcile_applies_nothing() {
+    let bus = PrivateBus::start();
+    let backend = Mock::with_workspaces(true);
+    let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    // Der Live-Befund: die Rolle wird gesetzt, aber der Reconcile hat nichts
+    // anzuwenden (`applied = false`) — SetRole darf das nicht als `false` melden.
+    // Der Mock antwortet wie der Daemon-Pfad: der Rueckgabewert ist die durchgefuehrte
+    // Rollaenderung, unabhaengig vom Reconcile-Ergebnis.
+    assert!(
+        client.set_role("DP-8", "left").expect("SetRole"),
+        "SetRole meldet Erfolg auch ohne angewandte Ausgangsaenderung"
+    );
+    assert_eq!(backend.calls(), vec![Call::SetRole("DP-8".into(), "left".into())]);
+}
+
+#[test]
+fn list_workspaces_needs_the_switch_and_says_so() {
+    let bus = PrivateBus::start();
+    let _server = serve_on(Mock::new(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    let err = client.list_workspaces().expect_err("ohne Schalter");
+    assert!(matches!(err, Error::NotEnabled(_)));
+    assert_eq!(
+        err.to_string(),
+        "org.hyprland.SmartMonitors1.Error.NotEnabled: \
+         Workspaces-Steuerung ist nicht aktiviert (workspaces.enabled = true setzen)"
+    );
 }

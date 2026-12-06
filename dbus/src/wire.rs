@@ -44,7 +44,47 @@ pub(crate) fn status_to_dict(status: &Status) -> Dict {
         "lidOnlyWithoutExternal".into(),
         OwnedValue::from(status.lid_only_without_external),
     );
+    dict.insert(
+        "workspacesEnabled".into(),
+        OwnedValue::from(status.workspaces_enabled),
+    );
     dict
+}
+
+/// `ListWorkspaces`: Rolle -> `{output, workspaces: [ {address, label, active, occupied, windows} ]}`.
+///
+/// Die Reihenfolge bleibt erhalten (Blocker g): das Drahtformat ist ein `Dict`, aber
+/// `Dict` ist ein `HashMap` — die Anzeigereihenfolge (`main`, `left`, `right`, …)
+/// geht beim Umbauen verloren. Darum traegt jede Gruppe ein `order`-Feld (die
+/// Position in der Anzeige), und `dict_to_workspaces` sortiert danach.
+pub(crate) fn workspaces_to_dict(
+    groups: &[crate::backend::WorkspaceGroup],
+) -> Result<Dict, Error> {
+    let mut dict = Dict::new();
+    for (index, group) in groups.iter().enumerate() {
+        let workspaces: Vec<Value<'_>> = group
+            .workspaces
+            .iter()
+            .map(|entry| {
+                let mut item = Dict::new();
+                item.insert("address".into(), sv(&entry.address));
+                item.insert("label".into(), sv(&entry.label));
+                item.insert("active".into(), OwnedValue::from(entry.active));
+                item.insert("occupied".into(), OwnedValue::from(entry.occupied));
+                item.insert("windows".into(), OwnedValue::from(entry.windows));
+                Value::from(OwnedValue::from(item))
+            })
+            .collect();
+        let array = zbus::zvariant::Array::from(workspaces);
+        let array = OwnedValue::try_from(Value::Array(array))
+            .map_err(|e| Error::Failed(format!("workspaces: {e}")))?;
+        let mut entry = Dict::new();
+        entry.insert("output".into(), sv(&group.output));
+        entry.insert("order".into(), OwnedValue::from(index as u32));
+        entry.insert("workspaces".into(), array);
+        dict.insert(group.role.clone(), OwnedValue::from(entry));
+    }
+    Ok(dict)
 }
 
 pub(crate) fn dict_to_state(dict: &Dict) -> Result<OutputState, Error> {
@@ -72,6 +112,9 @@ pub(crate) fn dict_to_output(dict: &Dict) -> Result<Output, Error> {
 }
 
 pub(crate) fn dict_to_status(dict: &Dict) -> Result<Status, Error> {
+    // `workspacesEnabled` ist optional (Blocker h): ein 0.5.0-Daemon kennt das Feld
+    // nicht. Fehlt es, gilt die Steuerung als aus — die CLI faellt dann nicht auf den
+    // direkten wlr-Pfad zurueck, sondern fragt den Daemon.
     Ok(Status {
         manager: as_string("manager", field(dict, "manager")?)?,
         other_manager: as_bool("otherManager", field(dict, "otherManager")?)?,
@@ -81,7 +124,46 @@ pub(crate) fn dict_to_status(dict: &Dict) -> Result<Status, Error> {
             "lidOnlyWithoutExternal",
             field(dict, "lidOnlyWithoutExternal")?,
         )?,
+        workspaces_enabled: field(dict, "workspacesEnabled")
+            .ok()
+            .and_then(|v| as_bool("workspacesEnabled", v).ok())
+            .unwrap_or(false),
     })
+}
+
+/// `ListWorkspaces`: das Top-Level-Wörterbuch (Rolle -> Gruppe) lesen.
+///
+/// Die Gruppen werden nach ihrem `order`-Feld sortiert — so bleibt die
+/// Anzeigereihenfolge (main/left/right/…/internal) auch über den Draht erhalten.
+pub(crate) fn dict_to_workspaces(dict: &Dict) -> Result<Vec<crate::backend::WorkspaceGroup>, Error> {
+    let mut groups = Vec::new();
+    for (role, value) in dict {
+        let group = as_dict("group", value)?;
+        let output = as_string("output", field(&group, "output")?)?;
+        let order = field(&group, "order")
+            .ok()
+            .and_then(|v| as_u32("order", v).ok())
+            .unwrap_or(u32::MAX);
+        let list = as_array("workspaces", field(&group, "workspaces")?)?;
+        let mut workspaces = Vec::new();
+        for item in &list {
+            let entry = as_dict("workspace", item)?;
+            workspaces.push(crate::backend::WorkspaceEntry {
+                address: as_string("address", field(&entry, "address")?)?,
+                label: as_string("label", field(&entry, "label")?)?,
+                active: as_bool("active", field(&entry, "active")?)?,
+                occupied: as_bool("occupied", field(&entry, "occupied")?)?,
+                windows: as_u32("windows", field(&entry, "windows")?)?,
+            });
+        }
+        groups.push((order, crate::backend::WorkspaceGroup {
+            role: role.clone(),
+            output,
+            workspaces,
+        }));
+    }
+    groups.sort_by_key(|(order, _)| *order);
+    Ok(groups.into_iter().map(|(_, group)| group).collect())
 }
 
 /// `SetOutput`: unbekannte Felder und falsche Typen sind `InvalidArgs`.
@@ -196,4 +278,41 @@ fn as_dict(key: &str, value: &OwnedValue) -> Result<Dict, Error> {
             other => Err(wrong_type(key, other)),
         })
         .collect()
+}
+
+fn as_array(key: &str, value: &OwnedValue) -> Result<Vec<OwnedValue>, Error> {
+    let Value::Array(array) = inner(value) else {
+        return Err(wrong_type(key, value));
+    };
+    array
+        .inner()
+        .iter()
+        .map(|element| {
+            OwnedValue::try_from(element.clone()).map_err(|e| Error::Failed(format!("{key}: {e}")))
+        })
+        .collect()
+}
+
+fn as_u32(key: &str, value: &OwnedValue) -> Result<u32, Error> {
+    Ok(as_f64(key, value)? as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Blocker h: `workspacesEnabled` ist optional. Ein 0.5.0-Daemon sendet das Feld
+    /// nicht — der Decoder liefert `false`, statt den Aufruf scheitern zu lassen.
+    #[test]
+    fn workspaces_enabled_is_optional() {
+        let dict = Dict::from([
+            ("manager".into(), OwnedValue::from(Str::from("shmd"))),
+            ("otherManager".into(), OwnedValue::from(false)),
+            ("version".into(), OwnedValue::from(Str::from("0.6.0"))),
+            ("lidPolicy".into(), OwnedValue::from(Str::from("suspend"))),
+            ("lidOnlyWithoutExternal".into(), OwnedValue::from(true)),
+        ]);
+        let status = dict_to_status(&dict).expect("dekodiert ohne workspacesEnabled");
+        assert!(!status.workspaces_enabled);
+    }
 }

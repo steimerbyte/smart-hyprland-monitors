@@ -3,7 +3,7 @@ use zbus::blocking::connection::Builder;
 use zbus::blocking::proxy::SignalIterator;
 use zbus::blocking::Proxy;
 
-use crate::backend::{Output, OutputPatch, Status};
+use crate::backend::{Output, OutputPatch, Status, WorkspaceGroup};
 use crate::error::Error;
 use crate::wire::{self, Dict};
 use crate::{BUS_NAME, INTERFACE_NAME, OBJECT_PATH, SIGNAL_CONFIG_CHANGED, SIGNAL_OUTPUTS_CHANGED};
@@ -69,6 +69,33 @@ impl Client {
     pub fn status(&self) -> Result<Status, Error> {
         let raw: Dict = self.proxy.call("GetStatus", &())?;
         wire::dict_to_status(&raw)
+    }
+
+    // Workspace-Steuerung — dieselben Methoden wie der Server.
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceGroup>, Error> {
+        let raw: Dict = self.proxy.call("ListWorkspaces", &())?;
+        wire::dict_to_workspaces(&raw)
+    }
+
+    pub fn focus_workspace(&self, address: &str) -> Result<bool, Error> {
+        Ok(self.proxy.call("FocusWorkspace", &(address,))?)
+    }
+
+    pub fn move_workspace(&self, address: &str, monitor: &str) -> Result<bool, Error> {
+        Ok(self.proxy.call("MoveWorkspace", &(address, monitor))?)
+    }
+
+    pub fn toggle_special_workspace(&self) -> Result<bool, Error> {
+        Ok(self.proxy.call("ToggleSpecialWorkspace", &())?)
+    }
+
+    pub fn rename_workspace(&self, address: &str, name: &str) -> Result<bool, Error> {
+        Ok(self.proxy.call("RenameWorkspace", &(address, name))?)
+    }
+
+    pub fn set_role(&self, output: &str, role: &str) -> Result<bool, Error> {
+        Ok(self.proxy.call("SetRole", &(output, role))?)
     }
 
     /// Blockierender Strom von `OutputsChanged`-Signalen; für die GUI in einen Thread legen.
