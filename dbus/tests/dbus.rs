@@ -119,6 +119,9 @@ struct Mock {
     status: Status,
     undo: Vec<String>,
     workspaces: Mutex<Vec<WorkspaceGroup>>,
+    /// Die Config, ueber die `set_role` laeuft — als Text, damit der Test den
+    /// Kandidaten vor dem Schreiben echt parsen kann (wie der Daemon, Blocker c).
+    config: Mutex<String>,
 }
 
 impl Mock {
@@ -141,6 +144,7 @@ impl Mock {
                 workspaces_enabled: enabled,
             },
             workspaces: Mutex::new(fixture_workspaces()),
+            config: Mutex::new(fixture_config()),
         })
     }
 
@@ -158,6 +162,7 @@ impl Mock {
                 workspaces_enabled: false,
             },
             workspaces: Mutex::new(fixture_workspaces()),
+            config: Mutex::new(fixture_config()),
         })
     }
 
@@ -286,8 +291,127 @@ impl Backend for Mock {
             .lock()
             .unwrap()
             .push(Call::SetRole(output.into(), role.into()));
+        // Der Daemon-Pfad, so weit der Mock ihn bilden kann: Kandidat bauen, **echten**
+        // Parse fahren (Blocker c), dann erst schreiben. So faellt ein doppeltes Key
+        // (`role= role = "right"`) im Test auf, bevor es die Platte erreicht.
+        // Leere Rolle = entfernen (wie der Daemon: die `role`-Zeile geht weg).
+        let candidate = if role.is_empty() {
+            remove_role_candidate(&self.config.lock().unwrap(), output)
+        } else {
+            build_role_candidate(&self.config.lock().unwrap(), output, role)
+        }
+        .map_err(Error::Failed)?;
+        // Der echte Parse ist das Gate: ein doppeltes Key faellt hier auf.
+        parse_toml(&candidate)?;
+        *self.config.lock().unwrap() = candidate;
         Ok(true)
     }
+}
+
+
+/// Die Config, ueber die der Mock `set_role` laufen laesst. Sie hat einen Head mit
+/// Identitaet und einer `role`-Zeile — so kann der Test setzen, aendern und entfernen.
+fn fixture_config() -> String {
+    "[[output]]\nname = \"DP-5\"\nmake = \"LG Electronics\"\nmodel = \"22EA63\"\nrole = \"left\"\n".to_string()
+}
+
+/// Der Text-Edit, den der Daemon in `set_output_role_text` macht: die `role`-Zeile der
+/// ersten passenden Regel ersetzen (oder ergaenzen), Zeilenenden-Kommentar bleibt.
+/// Ohne Passung: Fehler, wie der Daemon.
+fn build_role_candidate(config: &str, output: &str, role: &str) -> Result<String, String> {
+    let mut lines: Vec<String> = config.lines().map(str::to_string).collect();
+    let head = output;
+    // Erste [[output]]-Regel mit passendem `name` finden (der Mock kennt nur `name`).
+    let mut block_start = None;
+    let mut block_end = lines.len();
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim() == "[[output]]" {
+            block_start = Some(i);
+            continue;
+        }
+        if block_start.is_some() && line.trim_start().starts_with('[') {
+            block_end = i;
+            break;
+        }
+    }
+    let start = block_start.expect("Test-Config hat eine [[output]]-Regel");
+    // Der Mock matcht nur ueber `name` (genug fuer den Test). Passt kein Kopf, ist
+    // das ein Fehler (wie der Daemon: „keine Regel fuer diesen Ausgang") — kein
+    // Panic, damit der zbus-Handler nicht haengt.
+    let name_line = lines[start..block_end]
+        .iter()
+        .find(|l| l.trim_start().starts_with("name"))
+        .and_then(|l| l.split_once('='))
+        .map(|(_, v)| v.trim().trim_matches('"').to_string());
+    if name_line.as_deref() != Some(head) {
+        return Err(format!("keine Regel fuer {head:?}"));
+    }
+    let entry = format!("role = \"{role}\"");
+    match lines[start..block_end]
+        .iter()
+        .position(|l| l.trim_start().starts_with("role"))
+    {
+        Some(offset) => {
+            // Nur den Wert ersetzen — Zeilenenden-Kommentar bleibt.
+            let line = &lines[start + offset];
+            let (_, rest) = line.split_once('=').expect("role-Zeile");
+            let comment = match rest.find('#') {
+                Some(i) => format!("  {}", &rest[i..]),
+                None => String::new(),
+            };
+            lines[start + offset] = format!("role = \"{role}\"{comment}");
+        }
+        None => lines.insert(block_end, entry),
+    };
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
+/// Entfernt die `role`-Zeile der ersten passenden Regel — der Rueckgaengig auf
+/// „automatisch". Ohne Passung: Fehler, wie der Daemon.
+fn remove_role_candidate(config: &str, output: &str) -> Result<String, String> {
+    let mut lines: Vec<String> = config.lines().map(str::to_string).collect();
+    let mut block_start = None;
+    let mut block_end = lines.len();
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim() == "[[output]]" {
+            block_start = Some(i);
+            continue;
+        }
+        if block_start.is_some() && line.trim_start().starts_with('[') {
+            block_end = i;
+            break;
+        }
+    }
+    let start = block_start.expect("Test-Config hat eine [[output]]-Regel");
+    let name_line = lines[start..block_end]
+        .iter()
+        .find(|l| l.trim_start().starts_with("name"))
+        .and_then(|l| l.split_once('='))
+        .map(|(_, v)| v.trim().trim_matches('"').to_string());
+    if name_line.as_deref() != Some(output) {
+        return Err(format!("keine Regel fuer {output:?}"));
+    }
+    match lines[start..block_end]
+        .iter()
+        .position(|l| l.trim_start().starts_with("role"))
+    {
+        Some(offset) => {
+            lines.remove(start + offset);
+        }
+        None => return Err("keine Rolle gesetzt — nichts zu entfernen".to_string()),
+    };
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
+/// Echter TOML-Parse (wie der Daemon in `with_config_lock`). Ein Fehler ist ein
+/// `Error::Failed` — so meldet er sich auch ueber den D-Bus-Weg. `toml::Table`
+/// kann `[[output]]` als Array-of-Tables halten (im Gegensatz zu `toml::Value`).
+fn parse_toml(text: &str) -> Result<toml::Table, Error> {
+    toml::from_str(text).map_err(|e| Error::Failed(format!("TOML-Parse: {e}")))
 }
 
 /// `DP-5` will Position `0x0`, Transformation `90` und 60 Hz, real anliegend sind
@@ -909,10 +1033,48 @@ fn set_role_reports_success_even_when_the_reconcile_applies_nothing() {
     // Der Mock antwortet wie der Daemon-Pfad: der Rueckgabewert ist die durchgefuehrte
     // Rollaenderung, unabhaengig vom Reconcile-Ergebnis.
     assert!(
-        client.set_role("DP-8", "left").expect("SetRole"),
+        client.set_role("DP-5", "left").expect("SetRole"),
         "SetRole meldet Erfolg auch ohne angewandte Ausgangsaenderung"
     );
-    assert_eq!(backend.calls(), vec![Call::SetRole("DP-8".into(), "left".into())]);
+    assert_eq!(backend.calls(), vec![Call::SetRole("DP-5".into(), "left".into())]);
+}
+
+#[test]
+fn set_role_round_trips_set_change_and_remove() {
+    // Der Live-Weg, der bisher blind war: Rolle NEU setzen, dann AENDERN, dann
+    // entfernen. Jeder Kandidat wird vor dem Schreiben echt geparst (Blocker c) —
+    // ein doppeltes Key (`role= role = "right"`) faellt hier auf.
+    let bus = PrivateBus::start();
+    let backend = Mock::with_workspaces(true);
+    let _server = serve_on(backend.clone(), &bus.address).expect("serve on private bus");
+    let client = Client::at(&bus.address).expect("client");
+
+    // 1. Setzen: ausganglich `left`, auf `right` aendern — der Ersetzungs-Zweig.
+    assert!(client.set_role("DP-5", "right").expect("SetRole"));
+    assert_eq!(role_of(&backend, "DP-5"), Some("right".to_string()));
+
+    // 2. Nochmal aendern: `right` -> `main`. Genau eine role-Zeile.
+    assert!(client.set_role("DP-5", "main").expect("SetRole"));
+    assert_eq!(role_of(&backend, "DP-5"), Some("main".to_string()));
+    let config = backend.config.lock().unwrap().clone();
+    assert_eq!(config.lines().filter(|l| l.trim_start().starts_with("role")).count(), 1, "{config}");
+
+    // 3. Entfernen (leere Rolle): die role-Zeile geht weg, Config bleibt gueltig.
+    assert!(client.set_role("DP-5", "").expect("SetRole"));
+    assert_eq!(role_of(&backend, "DP-5"), None);
+    let config = backend.config.lock().unwrap().clone();
+    assert!(!config.contains("role"), "{config}");
+    parse_toml(&config).expect("Config nach Remove ist gueltig");
+}
+
+/// Lies die `role`-Zeile von `output` aus der Mock-Config — `None`, wenn weg.
+fn role_of(backend: &Mock, _output: &str) -> Option<String> {
+    let config = backend.config.lock().unwrap().clone();
+    config
+        .lines()
+        .find(|l| l.trim_start().starts_with("role"))
+        .and_then(|l| l.split_once('='))
+        .map(|(_, v)| v.trim().trim_matches('"').to_string())
 }
 
 #[test]

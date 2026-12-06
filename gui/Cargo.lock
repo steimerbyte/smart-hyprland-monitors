@@ -943,14 +943,14 @@ dependencies = [
 
 [[package]]
 name = "shm-dbus"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "zbus",
 ]
 
 [[package]]
 name = "shm-gui"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "async-channel",

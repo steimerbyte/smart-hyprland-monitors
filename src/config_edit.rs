@@ -82,13 +82,17 @@ pub fn set_output_role_text(text: &str, head: &HeadId, role: &str) -> Result<Str
     {
         Some(offset) => {
             // Nur den Wert ersetzen — Zeilenenden-Kommentare bleiben erhalten.
+            //
+            // Die Zeile wird vollstaendig neu aufgebaut: der Schluessel ist immer
+            // `role`, der Key-Praefix der alten Zeile darf **nicht** vorangestellt
+            // werden (sonst `role= role = "left"` — doppeltes Key, ungueltiges TOML).
             let line = &lines[start + offset];
-            let (key, rest) = line.split_once('=').expect("is_key_line");
+            let (_, rest) = line.split_once('=').expect("is_key_line");
             let comment = match rest.find('#') {
                 Some(index) => format!("  {}", &rest[index..]),
                 None => String::new(),
             };
-            lines[start + offset] = format!("{}= {entry}{comment}", key.trim());
+            lines[start + offset] = format!("role = \"{role}\"{comment}");
         }
         None => {
             // Am Blockende einfügen; Zeilenenden des Blocks bleiben.
@@ -305,22 +309,47 @@ role = "left"  # links
 scale = 1.5
 "#;
 
+    /// Parse-Kandidaten muessen gueltiges TOML sein — das ist das echte Gate von
+    /// `with_config_lock` (Blocker c).
+    fn parse_ok(text: &str) -> crate::config::Config {
+        crate::config::Config::parse(text, std::path::Path::new("/tmp/shm-edit.toml"))
+            .expect("Kandidat ist gueltige TOML-Config")
+    }
+
     #[test]
     fn role_line_is_replaced_and_the_comment_survives() {
         let out = set_output_role_text(CONFIG, &head(), "main").expect("edit");
-        assert!(out.contains("role = \"main\"  # links"), "{out}");
-        assert!(out.contains("scale = 1.5"), "{out}");
-        // Nur die role-Zeile hat sich geändert.
-        let before: Vec<&str> = CONFIG.lines().collect();
-        let after: Vec<&str> = out.lines().collect();
-        assert_eq!(before.len(), after.len());
-        for (b, a) in before.iter().zip(&after) {
-            if b.trim_start().starts_with("role") {
-                assert_ne!(b, a, "role-Zeile muss sich ändern");
-            } else {
-                assert_eq!(b, a, "andere Zeilen bleiben: {b}");
-            }
-        }
+        // Exakte Zeilen-Pruefung — `contains` wuerde die Guelschzeile
+        // `role= role = "main"` nicht sehen (er enthaelt das Teilstring).
+        let lines: Vec<&str> = out.lines().collect();
+        // (Die erste Zeile von `CONFIG` ist leer — das rohe Literal beginnt mit
+        // einem Zeilenumbruch — deshalb liegen `role` und `scale` auf 5 und 6.)
+        assert_eq!(lines[5], "role = \"main\"  # links", "{out}");
+        assert_eq!(lines[6], "scale = 1.5", "{out}");
+        assert_eq!(lines.len(), CONFIG.lines().count(), "{out}");
+        // Der Parse ist das echte Gate: ein doppeltes Key faellt hier auf.
+        let config = parse_ok(&out);
+        assert_eq!(config.output[0].role.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn existing_role_is_replaced_exactly_once() {
+        // Der Live-Fall: eine bestehende `role`-Zeile wird auf eine andere Rolle
+        // gesetzt. Vorher wurde daraus `role= role = "right"` (doppeltes Key) —
+        // Blocker c hat den Kandidaten abgefangen, aber der Set schlug fehl.
+        let out = set_output_role_text(CONFIG, &head(), "right").expect("edit");
+        let config = parse_ok(&out);
+        assert_eq!(config.output[0].role.as_deref(), Some("right"));
+        // Genau EINE role-Zeile, kein uebrig gebliebenes `left`.
+        let role_lines: Vec<&str> = out
+            .lines()
+            .filter(|line| is_role_line(line))
+            .collect();
+        assert_eq!(role_lines.len(), 1, "{out}");
+        assert!(out.contains("role = \"right\""), "{out}");
+        assert!(!out.contains("role = \"left\""), "{out}");
+        // Der Zeilenenden-Kommentar bleibt.
+        assert!(out.contains("# links"), "{out}");
     }
 
     #[test]

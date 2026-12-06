@@ -233,6 +233,31 @@ else
     echo "  FAIL SetRole(left, [11, 12])"
     fail=1
 fi
+# 6b. SetRole ueber den echten D-Bus-Weg (gdbus) — der Live-Pfad, der bisher blind war:
+# die Test-Config hat HEADLESS-1 mit `role = "left"`. Rollen AENDERN muss (true,) liefern,
+# auch wenn schon eine role-Zeile da ist (Ersetzungs-Zweig).
+setrole_gdbus() {
+    gdbus call --session \
+        --dest org.hyprland.SmartMonitors1 \
+        --object-path /org/hyprland/SmartMonitors1 \
+        --method org.hyprland.SmartMonitors1.SetRole HEADLESS-1 "$1" 2>&1
+}
+role_in_config() { grep -q "^role = \"$1\"" "$XDG_CONFIG_HOME/smart-hyprland-monitors/config.toml"; }
+out="$(setrole_gdbus right)"
+if [ "$out" = "(true,)" ] && role_in_config right; then
+    echo "  ok   SetRole(HEADLESS-1, right) via gdbus — Rolle geaendert"
+else
+    echo "  FAIL SetRole(HEADLESS-1, right) via gdbus: $out"
+    fail=1
+fi
+# Der zweite Aufruf (nochmal aendern) muss ebenfalls (true,) liefern — der Live-Fall.
+out="$(setrole_gdbus main)"
+if [ "$out" = "(true,)" ] && role_in_config main; then
+    echo "  ok   SetRole(HEADLESS-1, main) via gdbus — Rolle erneut geaendert"
+else
+    echo "  FAIL SetRole(HEADLESS-1, main) via gdbus: $out"
+    fail=1
+fi
 # Sonderfall: ein Workspace ohne Hyprland-ID (benannt) wird über die Adresse geführt.
 # Nach dem Umbenennen ist Workspace 11 benannt — die Adresse bleibt "Arbeit".
 if hyprctl workspaces -j 2>/dev/null | jq -e '.[] | select(.name == "Arbeit") | .id' >/dev/null 2>&1; then

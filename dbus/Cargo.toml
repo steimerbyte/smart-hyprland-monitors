@@ -1,6 +1,6 @@
 [package]
 name = "shm-dbus"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "D-Bus interface org.hyprland.SmartMonitors1 for Smart Hyprland Monitors"
 
@@ -13,3 +13,4 @@ zbus = "5.19"
 
 [dev-dependencies]
 serde_json = "1"
+toml = "0.9"
